@@ -1,4 +1,7 @@
-#!/bin/sh
+#!/bin/bash
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "${script_dir}"
 
 PASSED=0
 FAILED=0
@@ -8,7 +11,7 @@ mode=diff
 for p in "$@"; do
   case "$p" in
     --mode*)
-      mode=$(sed 's/^--mode=//' <<< $p)
+      mode="${p#--mode=}"
       ;;
     *)
       echo "Unknown parameter"
