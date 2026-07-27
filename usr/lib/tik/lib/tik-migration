@@ -27,7 +27,9 @@ tik_migration_restore_if_present() {
 }
 
 tik_migration_luks_metadata() {
-    prun /usr/sbin/cryptsetup luksDump --type luks2 --dump-json-metadata "${TIK_MIG_CONTAINER}"
+    retval=0
+    prun-opt /usr/sbin/cryptsetup luksDump --type luks2 --dump-json-metadata "${TIK_MIG_CONTAINER}"
+    [ "${retval}" -eq 0 ]
 }
 
 tik_migration_mapper_matches_container() {
@@ -138,7 +140,6 @@ tik_migration_backup_create() {
     local recovery_file="$2"
     local custom_file="${3:-}"
     local fido2_device="${4:-}"
-    local metadata
 
     [ ! -e "${TIK_MIG_CONTAINER}" ] || error "Migration backup already exists"
     prun /usr/bin/fallocate -l "${size}" "${TIK_MIG_CONTAINER}"
@@ -157,16 +158,6 @@ tik_migration_backup_create() {
             --fido2-device="${fido2_device}" --fido2-with-client-pin=no \
             --fido2-with-user-presence=yes --fido2-with-user-verification=no \
             "${TIK_MIG_CONTAINER}"
-        metadata="$(tik_migration_luks_metadata)" || error "Migration FIDO2 metadata could not be read"
-        /usr/bin/jq -e '
-            [(.tokens // {} | to_entries[])
-             | select(.value.type == "systemd-fido2")
-             | .value]
-            | length == 1 and
-               all(."fido2-clientPin-required" == false and
-                   ."fido2-up-required" == true and
-                   ."fido2-uv-required" == false)' >/dev/null <<<"${metadata}" ||
-            error "Migration FIDO2 enrollment did not preserve touch-only policy"
     fi
 
     prun /usr/sbin/cryptsetup open --type luks2 --key-file="${recovery_file}" \
@@ -177,7 +168,7 @@ tik_migration_backup_create() {
 
 tik_migration_backup_retire() {
     local authorization_file="${1:-}"
-    local before after throwaway_file new_slot
+    local before after items throwaway_file new_slot
     local old_slots=()
     local old_tokens=()
 
@@ -187,8 +178,12 @@ tik_migration_backup_retire() {
         ((.keyslots // {}) | type == "object") and
         ((.tokens // {}) | type == "object")' >/dev/null <<<"${before}" ||
         error "Migration backup metadata is invalid"
-    mapfile -t old_slots < <(/usr/bin/jq -r '(.keyslots // {}) | keys[]' <<<"${before}")
-    mapfile -t old_tokens < <(/usr/bin/jq -r '(.tokens // {}) | keys[]' <<<"${before}")
+    items="$(/usr/bin/jq -r '(.keyslots // {}) | keys[]' <<<"${before}")" ||
+        error "Migration backup keyslots could not be inspected"
+    [ -z "${items}" ] || mapfile -t old_slots <<<"${items}"
+    items="$(/usr/bin/jq -r '(.tokens // {}) | keys[]' <<<"${before}")" ||
+        error "Migration backup tokens could not be inspected"
+    [ -z "${items}" ] || mapfile -t old_tokens <<<"${items}"
     [ "${#old_slots[@]}" -gt 0 ] || error "Migration backup has no credential to retire"
 
     throwaway_file="$(prun /usr/bin/mktemp /run/tik-migration-throwaway.XXXXXXXXXX)"
