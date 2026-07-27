@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 
 cenity="../../usr/lib/tik/lib/cenity"
 . $cenity
@@ -68,4 +68,3 @@ if [[ ${c_retval} = ${z_retval} ]] && [[ ${c_result} = ${z_result} ]]; then
 fi
 
 echo "Result: $RESULT"
-

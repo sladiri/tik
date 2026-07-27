@@ -23,7 +23,7 @@ generate_recoveryKey() {
     tik_progress_step "Generating recovery key" 0
     log "[generate_recoveryKey] generating recovery key"
     modhex=('c' 'b' 'd' 'e' 'f' 'g' 'h' 'i' 'j' 'k' 'l' 'n' 'r' 't' 'u' 'v')
-    mapfile -t raw_key < <(hexdump -v --format '1/1 "%u\n"' -n 32 /dev/random)
+    mapfile -t raw_key < <(hexdump -v --format '1/1 "%u\n"' -n 32 /dev/urandom)
     [ "${#raw_key[@]}" = 32 ]
     key=""
     for ((i=0;i<"${#raw_key[@]}";++i)); do
@@ -50,8 +50,153 @@ display_recoveryKey() {
     log "[display_recoveryKey] recovery key dialogue dismissed"
 }
 
+fido2_devices() {
+    LC_ALL=C SYSTEMD_COLORS=0 SYSTEMD_EMOJI=0 /usr/bin/systemd-cryptenroll --fido2-device=list 2>/dev/null | /usr/bin/awk '$1 ~ "^/dev/" { print $1 }'
+}
+
+luks_metadata() {
+    prun /usr/sbin/cryptsetup luksDump --type luks2 --dump-json-metadata "${TIK_CRYPT_PART}"
+}
+
+fido2_unlocks() {
+    local token_id="${1:-}"
+    local keyslot="${2:-}"
+    local options=()
+
+    if [ -n "${token_id}" ]; then
+        options+=(--token-id="${token_id}" --key-slot="${keyslot}")
+    fi
+
+    retval=0
+    prun-opt /usr/sbin/cryptsetup open --type luks2 --test-passphrase --token-only --token-type=systemd-fido2 "${options[@]}" "${TIK_CRYPT_PART}"
+    [ "${retval}" == 0 ]
+}
+
+fido2_failure() {
+    local message="$1"
+
+    if ! d_opt --question --no-wrap --title="FIDO2 Enrollment Failed" --ok-label="Continue Installation" --cancel-label="Cancel Installation" --text="${message} Continue installation without FIDO2 disk unlock?"; then
+        error "${message}"
+    fi
+    log "[enroll_fido2] WARNING: ${message}; continuing without FIDO2"
+    return 1
+}
+
+enroll_fido2() {
+    local before after existing_count enroll_status new_token new_slot
+    local require_pin=true
+    local fido2_device
+    local fido2_devices=()
+    local fido2_options=(--fido2-with-user-presence=yes --fido2-with-user-verification=no)
+    local new_slots=()
+    local new_tokens=()
+
+    while true; do
+        mapfile -t fido2_devices < <(fido2_devices)
+        if [ "${#fido2_devices[@]}" == 0 ]; then
+            log "[enroll_fido2] no compatible FIDO2 token found, skipping"
+            return 1
+        fi
+        if [ "${#fido2_devices[@]}" == 1 ]; then
+            fido2_device="${fido2_devices[0]}"
+            break
+        fi
+        if ! d_opt --question --no-wrap --title="Multiple FIDO2 Tokens Detected" --ok-label="Retry" --cancel-label="Skip" --text="Disconnect all but the FIDO2 token to enroll, then retry."; then
+            log "[enroll_fido2] multiple compatible tokens found, enrollment skipped"
+            return 1
+        fi
+    done
+
+    if [ ! -x /usr/bin/jq ]; then
+        fido2_failure "FIDO2 enrollment cannot be inspected because jq is unavailable."
+        return
+    fi
+    if ! before="$(luks_metadata)" || ! /usr/bin/jq -e . >/dev/null <<<"${before}"; then
+        fido2_failure "Existing disk unlock metadata could not be inspected."
+        return
+    fi
+
+    existing_count="$(/usr/bin/jq -r '[(.tokens // {} | to_entries[]) | select(.value.type == "systemd-fido2")] | length' <<<"${before}")"
+    if [ "${existing_count}" -gt 0 ] && d_opt --question --no-wrap --title="Existing FIDO2 Disk Key" --ok-label="Test Existing Key" --cancel-label="Enroll Another Key" --text="This disk already has a FIDO2 enrollment. Test whether the connected token can unlock it?"; then
+        if fido2_unlocks; then
+            log "[enroll_fido2] existing FIDO2 enrollment verified"
+            return 0
+        fi
+        d --warning --no-wrap --title="Existing FIDO2 Key Unavailable" --text="The connected token could not use any existing FIDO2 enrollment. You may enroll it as an additional key."
+    fi
+
+    if ! d_opt --question --no-wrap --title="Enroll FIDO2 Token?" --ok-label="Enroll FIDO2 Token" --cancel-label="Skip" --text="Use the detected FIDO2 token as an additional disk unlock fallback?"; then
+        log "[enroll_fido2] FIDO2 enrollment declined"
+        return 1
+    fi
+
+    if d_opt --question --no-wrap --title="Require FIDO2 PIN?" --ok-label="PIN plus Touch" --cancel-label="Touch Only" --text="Require the FIDO2 token PIN plus touch to unlock the disk?"; then
+        fido2_options+=(--fido2-with-client-pin=yes)
+    else
+        require_pin=false
+        fido2_options+=(--fido2-with-client-pin=no)
+    fi
+
+    retval=0
+    prun-opt /usr/bin/systemd-cryptenroll --unlock-key-file="${tik_keyfile}" --fido2-device="${fido2_device}" "${fido2_options[@]}" "${TIK_CRYPT_PART}"
+    enroll_status="${retval}"
+
+    if ! after="$(luks_metadata)" || ! /usr/bin/jq -e . >/dev/null <<<"${after}"; then
+        error "FIDO2 enrollment changed the disk but its metadata could not be verified"
+    fi
+
+    mapfile -t new_slots < <(/usr/bin/jq -nr --argjson before "${before}" --argjson after "${after}" '((($after.keyslots // {}) | keys) - (($before.keyslots // {}) | keys))[]')
+    mapfile -t new_tokens < <(/usr/bin/jq -nr --argjson before "${before}" --argjson after "${after}" '((($after.tokens // {}) | keys) - (($before.tokens // {}) | keys))[]')
+
+    if ! /usr/bin/jq -en --argjson before "${before}" --argjson after "${after}" '
+        all(($before.keyslots // {}) | keys[]; $after.keyslots[.] == $before.keyslots[.]) and
+        all(($before.tokens // {}) | keys[]; $after.tokens[.] == $before.tokens[.])' >/dev/null; then
+        error "FIDO2 enrollment unexpectedly modified an existing disk key"
+    fi
+    if [ "${#new_slots[@]}" -gt 1 ] || [ "${#new_tokens[@]}" -gt 1 ]; then
+        error "FIDO2 enrollment made ambiguous disk metadata changes; refusing unsafe rollback"
+    fi
+
+    new_slot="${new_slots[0]:-}"
+    new_token="${new_tokens[0]:-}"
+    if [ "${enroll_status}" == 0 ] && [ -n "${new_slot}" ] && [ -n "${new_token}" ] &&
+       /usr/bin/jq -e --arg token "${new_token}" --arg slot "${new_slot}" --argjson require_pin "${require_pin}" '
+           .tokens[$token].type == "systemd-fido2" and
+           .tokens[$token].keyslots == [$slot] and
+           .tokens[$token]["fido2-clientPin-required"] == $require_pin and
+           .tokens[$token]["fido2-up-required"] == true and
+           .tokens[$token]["fido2-uv-required"] == false and
+           .keyslots[$slot] != null' >/dev/null <<<"${after}" &&
+       fido2_unlocks "${new_token}" "${new_slot}"; then
+        log "[enroll_fido2] FIDO2 token ${new_token}, keyslot ${new_slot} enrolled and verified"
+        return 0
+    fi
+
+    if [ -n "${new_token}" ]; then
+        retval=0
+        prun-opt /usr/sbin/cryptsetup token remove --batch-mode --token-id="${new_token}" "${TIK_CRYPT_PART}"
+        [ "${retval}" == 0 ] || error "Failed to remove unverified FIDO2 token ${new_token}"
+    fi
+    if [ -n "${new_slot}" ]; then
+        retval=0
+        prun-opt /usr/bin/systemd-cryptenroll --wipe-slot="${new_slot}" "${TIK_CRYPT_PART}"
+        [ "${retval}" == 0 ] || error "Failed to remove unverified FIDO2 keyslot ${new_slot}"
+    fi
+
+    if ! after="$(luks_metadata)" || ! /usr/bin/jq -e --argjson before "${before}" '
+        (.tokens // {}) == ($before.tokens // {}) and
+        (.keyslots // {}) == ($before.keyslots // {})' >/dev/null <<<"${after}"; then
+        error "Unverified FIDO2 enrollment could not be rolled back safely"
+    fi
+
+    fido2_failure "The FIDO2 token could not be enrolled and verified."
+}
+
 configure_encryption() {
+    local fido2_crypttab=""
+
     tik_target_mount "" "required"
+    enroll_fido2 && fido2_crypttab=",fido2-device=auto"
 
     tik_progress_step "Configuring encryption and boot" 20
 
@@ -68,7 +213,7 @@ configure_encryption() {
     # /etc/crypttab is a hard requirement of sdbootutil for updating predictions
     cryptUUID=$(lsblk -n -r -d -o UUID "${TIK_CRYPT_PART}")
     cryptName="${TIK_CRYPT_MAPPER:-cr_root}"
-    echo "${cryptName} UUID=${cryptUUID} none x-initrd.attach" | prun tee "${TIK_ROOT_MNT}/etc/crypttab"
+    echo "${cryptName} UUID=${cryptUUID} none x-initrd.attach${fido2_crypttab}" | prun tee "${TIK_ROOT_MNT}/etc/crypttab"
 
     # FIXME: Dracut gets confused by previous installations on occasion with the default config, override the problematic option temporarily
     echo "hostonly_cmdline=\"no\"" | prun tee "${TIK_ROOT_MNT}/etc/dracut.conf.d/99-tik.conf"

@@ -1,0 +1,335 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright 2026 SUSE LLC
+
+TIK_MIG_CONTAINER="${TIK_MIG_CONTAINER:-/var/lib/tik/mig.luks}"
+TIK_MIG_MAPPER="${TIK_MIG_MAPPER:-tik-migration}"
+TIK_MIG_MOUNT="${TIK_MIG_MOUNT:-/var/lib/tik/mig}"
+
+tik_migration_copy_if_present() {
+    local source=$1
+    local destination=$2
+
+    if [ -e "${source}" ] || [ -L "${source}" ]; then
+        prun /usr/bin/cp -a "${source}" "${destination}"
+    fi
+}
+
+tik_migration_restore_if_present() {
+    local source=$1
+    local destination=$2
+
+    if [ -d "${source}" ] && [ ! -L "${source}" ]; then
+        prun /usr/bin/mkdir -p "${destination}"
+        prun /usr/bin/cp -a "${source}/." "${destination}"
+    elif [ -e "${source}" ] || [ -L "${source}" ]; then
+        prun /usr/bin/cp -a "${source}" "${destination}"
+    fi
+}
+
+tik_migration_list_nested_subvolumes() {
+    local root=$1
+    local -n output_paths=$2
+    local candidate_id fs_root id line mount_target path prefix relative root_path target_path list_file
+
+    mount_target="$(prun /usr/bin/findmnt --noheadings --output TARGET --target "${root}")" || return 1
+    fs_root="$(prun /usr/bin/findmnt --noheadings --output FSROOT --target "${root}")" || return 1
+    root_path="$(/usr/bin/readlink -m "${root}")"
+    target_path="$(/usr/bin/readlink -m "${mount_target}")"
+    if [ "${target_path}" = / ]; then
+        relative="${root_path#/}"
+    else
+        case "${root_path}" in
+            "${target_path}") relative="" ;;
+            "${target_path}/"*) relative="${root_path#"${target_path}/"}" ;;
+            *) return 1 ;;
+        esac
+    fi
+    prefix="${fs_root#/}"
+    [ -z "${relative}" ] || prefix="${prefix:+${prefix}/}${relative}"
+
+    list_file="$(/usr/bin/mktemp /tmp/tik-subvolumes.XXXXXXXXXX)" || return 1
+    prun /usr/sbin/btrfs subvolume list "${root}" --sort=path >"${list_file}" || {
+        /usr/bin/rm -f "${list_file}"
+        return 1
+    }
+
+    output_paths=()
+    while IFS= read -r line; do
+        case "${line}" in
+            *" path "*)
+                id="${line#ID }"
+                id="${id%% *}"
+                path="${line#* path }"
+                if [ -n "${prefix}" ]; then
+                    case "${path}" in
+                        "${prefix}/"*) path="${path#"${prefix}/"}" ;;
+                    esac
+                fi
+                [ -d "${root_path}/${path}" ] || continue
+                candidate_id="$(prun /usr/sbin/btrfs inspect-internal rootid "${root_path}/${path}")" || return 1
+                [ "${candidate_id}" = "${id}" ] || continue
+                output_paths+=("${path}")
+                ;;
+        esac
+    done <"${list_file}"
+    /usr/bin/rm -f "${list_file}"
+}
+
+tik_migration_validate_nested_backup() {
+    local root=$1
+    local manifest=$2
+    local legacy_root=${3:-}
+    local prefix actual actual_name backup_name relative seen found i
+    local fields=()
+    local paths=()
+    local expected_names=()
+    local expected_paths=()
+
+    if [ ! -e "${manifest}" ]; then
+        [ ! -e "${root}" ] || return 1
+        if [ -n "${legacy_root}" ] && [ -d "${legacy_root}" ]; then
+            tik_migration_list_nested_subvolumes "${legacy_root}" paths || return 1
+            [ "${#paths[@]}" -eq 0 ] || return 1
+        fi
+        return 0
+    fi
+
+    [ -f "${manifest}" ] && [ -d "${root}" ] || return 1
+    mapfile -d '' -t fields <"${manifest}" || return 1
+    [ "${#fields[@]}" -gt 0 ] && [ "$(( ${#fields[@]} % 2 ))" -eq 0 ] || return 1
+
+    for ((i=0; i < ${#fields[@]}; i+=2)); do
+        backup_name="${fields[i]}"
+        relative="${fields[i + 1]}"
+        [[ "${backup_name}" =~ ^nested-[0-9]+$ ]] || return 1
+        [ -n "${relative}" ] && [ "${relative#/}" = "${relative}" ] &&
+            [[ ! "${relative}" =~ (^|/)\.\.($|/) ]] || return 1
+        for seen in "${expected_names[@]}"; do
+            [ "${seen}" != "${backup_name}" ] || return 1
+        done
+        for seen in "${expected_paths[@]}"; do
+            [ "${seen}" != "${relative}" ] || return 1
+        done
+        [ -d "${root}/${backup_name}" ] || return 1
+        expected_names+=("${backup_name}")
+        expected_paths+=("${relative}")
+    done
+
+    tik_migration_list_nested_subvolumes "${root}" paths || return 1
+    [ "${#paths[@]}" -eq "${#expected_names[@]}" ] || return 1
+    for actual in "${paths[@]}"; do
+        actual_name="${actual##*/}"
+        [ "${actual}" = "${actual_name}" ] || return 1
+        found=0
+        for backup_name in "${expected_names[@]}"; do
+            [ "${backup_name}" != "${actual_name}" ] || found=1
+        done
+        [ "${found}" -eq 1 ] || return 1
+    done
+}
+
+tik_migration_luks_metadata() {
+    prun /usr/sbin/cryptsetup luksDump --type luks2 --dump-json-metadata "${TIK_MIG_CONTAINER}"
+}
+
+tik_migration_mapper_matches_container() {
+    local loop_file
+
+    loop_file="$(prun /usr/sbin/cryptsetup status "${TIK_MIG_MAPPER}" |
+        /usr/bin/awk '$1 == "loop:" { print $2; exit }')" || return 1
+    [ -n "${loop_file}" ] || return 1
+    [ "$(/usr/bin/readlink -f "${loop_file}")" = "$(/usr/bin/readlink -f "${TIK_MIG_CONTAINER}")" ]
+}
+
+tik_migration_mount_matches_mapper() {
+    local source
+
+    source="$(/usr/bin/findmnt --noheadings --output SOURCE --target "${TIK_MIG_MOUNT}")" || return 1
+    source="${source%%\[*}"
+    [ "$(/usr/bin/readlink -f "${source}")" = "$(/usr/bin/readlink -f "/dev/mapper/${TIK_MIG_MAPPER}")" ]
+}
+
+tik_migration_fido2_devices() {
+    LC_ALL=C SYSTEMD_COLORS=0 SYSTEMD_EMOJI=0 \
+        /usr/bin/systemd-cryptenroll --fido2-device=list 2>/dev/null |
+        /usr/bin/awk '$1 ~ "^/dev/" { print $1 }'
+}
+
+tik_migration_generate_recovery_key() {
+    local byte i key=""
+    local modhex=(c b d e f g h i j k l n r t u v)
+    local bytes=()
+
+    mapfile -t bytes < <(/usr/bin/hexdump -v --format '1/1 "%u\n"' -n 32 /dev/urandom)
+    [ "${#bytes[@]}" -eq 32 ] || return 1
+    for ((i = 0; i < ${#bytes[@]}; i++)); do
+        [ "${i}" -gt 0 ] && [ "$((i % 4))" -eq 0 ] && key="${key}-"
+        byte="${bytes[i]}"
+        key="${key}${modhex[$((byte >> 4))]}${modhex[$((byte & 15))]}"
+    done
+    printf '%s' "${key}"
+}
+
+tik_migration_backup_test_key() {
+    local key_file="$1"
+
+    retval=0
+    prun-opt /usr/sbin/cryptsetup open --type luks2 --test-passphrase \
+        --disable-external-tokens --key-file="${key_file}" "${TIK_MIG_CONTAINER}"
+    [ "${retval}" -eq 0 ]
+}
+
+tik_migration_backup_test_fido2() {
+    retval=0
+    prun-opt /usr/sbin/cryptsetup open --type luks2 --test-passphrase --token-only \
+        --token-type=systemd-fido2 "${TIK_MIG_CONTAINER}"
+    [ "${retval}" -eq 0 ]
+}
+
+tik_migration_backup_open() {
+    local key_file="${1:-}"
+
+    if [ -e "/dev/mapper/${TIK_MIG_MAPPER}" ]; then
+        tik_migration_mapper_matches_container || {
+            error "Migration mapper belongs to another container"
+            return 1
+        }
+    else
+        retval=0
+        if [ -n "${key_file}" ]; then
+            prun-opt /usr/sbin/cryptsetup open --type luks2 --key-file="${key_file}" \
+                "${TIK_MIG_CONTAINER}" "${TIK_MIG_MAPPER}"
+        else
+            prun-opt /usr/sbin/cryptsetup open --type luks2 --token-only \
+                --token-type=systemd-fido2 "${TIK_MIG_CONTAINER}" "${TIK_MIG_MAPPER}"
+        fi
+        [ "${retval}" -eq 0 ] || return "${retval}"
+    fi
+
+    prun /usr/bin/mkdir -p "${TIK_MIG_MOUNT}"
+    if /usr/bin/mountpoint -q "${TIK_MIG_MOUNT}"; then
+        tik_migration_mount_matches_mapper || {
+            error "Migration mountpoint belongs to another device"
+            return 1
+        }
+    else
+        prun /usr/bin/mount -o nodev,nosuid,noexec,compress=zstd:1 \
+            "/dev/mapper/${TIK_MIG_MAPPER}" "${TIK_MIG_MOUNT}"
+    fi
+}
+
+tik_migration_backup_close() {
+    if /usr/bin/mountpoint -q "${TIK_MIG_MOUNT}"; then
+        tik_migration_mount_matches_mapper || {
+            error "Refusing to close unrelated migration mountpoint"
+            return 1
+        }
+        prun /usr/bin/umount "${TIK_MIG_MOUNT}"
+    fi
+    if [ -e "/dev/mapper/${TIK_MIG_MAPPER}" ]; then
+        tik_migration_mapper_matches_container || {
+            error "Refusing to close unrelated migration mapper"
+            return 1
+        }
+        prun /usr/sbin/cryptsetup close "${TIK_MIG_MAPPER}"
+    fi
+}
+
+tik_migration_backup_create() {
+    local size="$1"
+    local recovery_file="$2"
+    local custom_file="${3:-}"
+    local fido2_device="${4:-}"
+    local metadata
+
+    [ ! -e "${TIK_MIG_CONTAINER}" ] || error "Migration backup already exists"
+    prun /usr/bin/fallocate -l "${size}" "${TIK_MIG_CONTAINER}"
+    prun /usr/bin/chmod 0600 "${TIK_MIG_CONTAINER}"
+    prun /usr/sbin/cryptsetup luksFormat --batch-mode --type luks2 \
+        --key-file="${recovery_file}" "${TIK_MIG_CONTAINER}"
+
+    if [ -n "${custom_file}" ]; then
+        prun /usr/sbin/cryptsetup luksAddKey --batch-mode \
+            --key-file="${recovery_file}" --new-keyfile="${custom_file}" \
+            "${TIK_MIG_CONTAINER}"
+    fi
+
+    if [ -n "${fido2_device}" ]; then
+        prun /usr/bin/systemd-cryptenroll --unlock-key-file="${recovery_file}" \
+            --fido2-device="${fido2_device}" --fido2-with-client-pin=no \
+            --fido2-with-user-presence=yes --fido2-with-user-verification=no \
+            "${TIK_MIG_CONTAINER}"
+        metadata="$(tik_migration_luks_metadata)" || error "Migration FIDO2 metadata could not be read"
+        /usr/bin/jq -e '
+            [(.tokens // {} | to_entries[])
+             | select(.value.type == "systemd-fido2")
+             | .value]
+            | length == 1 and
+               all(."fido2-clientPin-required" == false and
+                   ."fido2-up-required" == true and
+                   ."fido2-uv-required" == false)' >/dev/null <<<"${metadata}" ||
+            error "Migration FIDO2 enrollment did not preserve touch-only policy"
+    fi
+
+    prun /usr/sbin/cryptsetup open --type luks2 --key-file="${recovery_file}" \
+        "${TIK_MIG_CONTAINER}" "${TIK_MIG_MAPPER}"
+    prun /usr/sbin/mkfs.btrfs -f "/dev/mapper/${TIK_MIG_MAPPER}"
+    tik_migration_backup_open "${recovery_file}"
+}
+
+tik_migration_backup_retire() {
+    local authorization_file="${1:-}"
+    local before after throwaway_file new_slot
+    local old_slots=()
+    local old_tokens=()
+
+    tik_migration_backup_close
+    before="$(tik_migration_luks_metadata)" || error "Migration backup metadata could not be read"
+    /usr/bin/jq -e '
+        ((.keyslots // {}) | type == "object") and
+        ((.tokens // {}) | type == "object")' >/dev/null <<<"${before}" ||
+        error "Migration backup metadata is invalid"
+    mapfile -t old_slots < <(/usr/bin/jq -r '(.keyslots // {}) | keys[]' <<<"${before}")
+    mapfile -t old_tokens < <(/usr/bin/jq -r '(.tokens // {}) | keys[]' <<<"${before}")
+    [ "${#old_slots[@]}" -gt 0 ] || error "Migration backup has no credential to retire"
+
+    throwaway_file="$(prun /usr/bin/mktemp /run/tik-migration-throwaway.XXXXXXXXXX)"
+    prun /usr/bin/chmod 0600 "${throwaway_file}"
+    prun /usr/bin/dd if=/dev/urandom of="${throwaway_file}" bs=64 count=1 status=none
+
+    if [ -n "${authorization_file}" ]; then
+        prun /usr/sbin/cryptsetup luksAddKey --batch-mode \
+            --key-file="${authorization_file}" --new-keyfile="${throwaway_file}" \
+            "${TIK_MIG_CONTAINER}"
+    else
+        prun /usr/sbin/cryptsetup luksAddKey --batch-mode --token-only \
+            --token-type=systemd-fido2 --new-keyfile="${throwaway_file}" \
+            "${TIK_MIG_CONTAINER}"
+    fi
+
+    after="$(tik_migration_luks_metadata)" || error "Migration backup metadata could not be read after retirement"
+    new_slot="$(/usr/bin/jq -nr --argjson before "${before}" --argjson after "${after}" \
+        '((($after.keyslots // {}) | keys) - (($before.keyslots // {}) | keys)) | if length == 1 then .[0] else empty end')"
+    [ -n "${new_slot}" ] || error "Throwaway migration credential could not be identified"
+    prun /usr/sbin/cryptsetup open --type luks2 --test-passphrase --disable-external-tokens \
+        --key-slot="${new_slot}" --key-file="${throwaway_file}" "${TIK_MIG_CONTAINER}"
+
+    local token slot
+    for token in "${old_tokens[@]}"; do
+        prun /usr/sbin/cryptsetup token remove --batch-mode --token-id="${token}" \
+            "${TIK_MIG_CONTAINER}"
+    done
+    for slot in "${old_slots[@]}"; do
+        prun /usr/sbin/cryptsetup luksKillSlot --batch-mode --key-file="${throwaway_file}" \
+            "${TIK_MIG_CONTAINER}" "${slot}"
+    done
+
+    after="$(tik_migration_luks_metadata)" || error "Retired migration backup metadata could not be read"
+    /usr/bin/jq -e --arg slot "${new_slot}" '
+        ((.keyslots // {}) | keys) == [$slot] and
+        ((.tokens // {}) | length) == 0' >/dev/null <<<"${after}" ||
+        error "Migration backup credentials were not retired"
+
+    prun /usr/bin/rm -f "${throwaway_file}"
+    log "[tik_migration_backup_retire] migration backup credentials retired"
+}

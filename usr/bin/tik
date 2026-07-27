@@ -82,3 +82,10 @@ load_modules "post" "custom"
 
 wipe_keyfile
 set_boot_target
+
+if [ "${TIK_MIG_RETIRE_PENDING:-0}" -eq 1 ]; then
+    tik_migration_backup_retire "${TIK_MIG_AUTH_FILE:-}"
+    prun /usr/bin/rm -f /var/lib/tik/mig.retired.luks
+    prun /usr/bin/mv "${TIK_MIG_CONTAINER}" /var/lib/tik/mig.retired.luks
+    [ -z "${TIK_MIG_AUTH_FILE:-}" ] || /usr/bin/rm -f "${TIK_MIG_AUTH_FILE}"
+fi

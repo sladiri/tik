@@ -2,29 +2,168 @@
 # SPDX-FileCopyrightText: Copyright 2024 SUSE LLC
 # SPDX-FileCopyrightText: Copyright 2024 Richard Brown
 
-mig_dir=/var/lib/tik/mig
+. "${tik_dir}/lib/tik-migration"
+
+mig_dir="${TIK_MIG_MOUNT}"
+mig_container="${TIK_MIG_CONTAINER}"
+mig_partial="${TIK_MIG_CONTAINER}.partial"
+mig_retired=/var/lib/tik/mig.retired.luks
 snap_dir=homebk
+nested_dir=nested
+nested_manifest=nested.paths
 home_size=0
 tik_stick_size=0
-if [ ! -d ${mig_dir} ]; then
-    prun /usr/bin/mkdir -p ${mig_dir}
+TIK_MIG_ENCRYPTED=0
+TIK_MIG_AUTH_FILE=""
+
+migration_secret_file() {
+    local value="$1"
+    local secret_dir secret_file
+
+    secret_dir="${XDG_RUNTIME_DIR:-/run/user/$(/usr/bin/id -u)}/tik-migration"
+    /usr/bin/mkdir -p "${secret_dir}"
+    /usr/bin/chmod 0700 "${secret_dir}"
+    secret_file="$(/usr/bin/mktemp "${secret_dir}/key.XXXXXXXXXX")"
+    /usr/bin/chmod 0600 "${secret_file}"
+    printf '%s' "${value}" >"${secret_file}"
+    printf '%s' "${secret_file}"
+}
+
+migration_unlock_backup() {
+    local passphrase
+
+    if tik_migration_backup_open; then
+        TIK_MIG_ENCRYPTED=1
+        return 0
+    fi
+
+    while true; do
+        passphrase="$(tik_prompt_passphrase "Unlock encrypted migration backup" "Cancel Installation")"
+        [ -n "${passphrase}" ] || error "Encrypted migration backup was not unlocked"
+        TIK_MIG_AUTH_FILE="$(migration_secret_file "${passphrase}")"
+        unset passphrase
+        if tik_migration_backup_open "${TIK_MIG_AUTH_FILE}"; then
+            TIK_MIG_ENCRYPTED=1
+            return 0
+        fi
+        /usr/bin/rm -f "${TIK_MIG_AUTH_FILE}"
+        TIK_MIG_AUTH_FILE=""
+        d --warning --no-wrap --title="Incorrect passphrase" --text="Failed to unlock the encrypted migration backup."
+    done
+}
+
+migration_create_encrypted_backup() {
+    local recovery recovery_file custom custom_check custom_file=""
+    local fido2_device container_size
+    local fido2_devices=()
+
+    mapfile -t fido2_devices < <(tik_migration_fido2_devices)
+    [ "${#fido2_devices[@]}" -eq 1 ] ||
+        error "Encrypted migration backup requires exactly one connected FIDO2 token"
+    fido2_device="${fido2_devices[0]}"
+
+    recovery="$(tik_migration_generate_recovery_key)" || error "Failed to generate migration recovery passphrase"
+    recovery_file="$(migration_secret_file "${recovery}")"
+    TIK_MIG_AUTH_FILE="${recovery_file}"
+
+    logging=false
+    d --width=500 --height=500 --no-wrap --warning --icon=security-high-symbolic \
+        --title="Migration Backup Recovery Passphrase" \
+        --text="Save this recovery passphrase before continuing:\n\n<b><big>${recovery}</big></b>\n\n<span face='monospace'>$(qrencode "${recovery}" -t UTF8i)</span>"
+    logging=true
+    unset recovery
+
+    if d_opt --question --no-wrap --title="Add Migration Backup Passphrase?" \
+        --ok-label="Add Passphrase" --cancel-label="FIDO2 and Recovery Only" \
+        --text="Add a custom passphrase as another way to unlock the encrypted migration backup?"; then
+        while true; do
+            logging=false
+            d_opt --password --title="Set Migration Backup Passphrase"
+            custom="${result}"
+            d_opt --password --title="Type Migration Backup Passphrase Again"
+            custom_check="${result}"
+            logging=true
+            if [ -n "${custom}" ] && [ "${custom}" = "${custom_check}" ]; then
+                custom_file="$(migration_secret_file "${custom}")"
+                unset custom custom_check
+                break
+            fi
+            unset custom custom_check
+            d --warning --no-wrap --title="Passphrase did not match" --text="Please try again"
+        done
+    fi
+
+    container_size=$((home_size + home_size / 10 + 536870912))
+    [ "${container_size}" -le "$((tik_stick_size - 268435456))" ] ||
+        error "Not enough space for an encrypted migration backup"
+    TIK_MIG_CONTAINER="${mig_partial}"
+    prun /usr/bin/rm -f "${TIK_MIG_CONTAINER}"
+    tik_migration_backup_create "${container_size}" "${recovery_file}" "${custom_file}" "${fido2_device}"
+    tik_migration_backup_test_key "${recovery_file}" || error "Migration recovery passphrase verification failed"
+    tik_migration_backup_test_fido2 || error "Migration FIDO2 verification failed"
+    if [ -n "${custom_file}" ]; then
+        tik_migration_backup_test_key "${custom_file}" || error "Migration custom passphrase verification failed"
+        /usr/bin/rm -f "${custom_file}"
+    fi
+    TIK_MIG_ENCRYPTED=1
+}
+
+prun /usr/bin/mkdir -p "${mig_dir}"
+
+if [ -f "${mig_partial}" ]; then
+    TIK_MIG_CONTAINER="${mig_partial}"
+    tik_migration_backup_close
+    prun /usr/bin/rm -f "${mig_partial}"
+    TIK_MIG_CONTAINER="${mig_container}"
 fi
 
-if [ ! -z "$(ls -A ${mig_dir})" ]; then
+# A retired container has no usable credential and can be reclaimed on the next install.
+prun /usr/bin/rm -f "${mig_retired}"
+
+if [ -f "${mig_container}" ]; then
+    TIK_MIG_CONTAINER="${mig_container}"
+    migration_unlock_backup
+    [ -f "${mig_dir}/.tik-complete" ] || error "Encrypted migration backup is incomplete"
+fi
+
+if [ -n "$(/usr/bin/ls -A "${mig_dir}")" ]; then
     log "[mig] existing backup found"
-    d_opt --question --no-wrap --cancel-label="No, Delete Backup" --title="Existing user backup detected" --text="These users can be restored to the new installation\n\nWould you like to use this backup?"
-    oldbackupyn=$?
+    if [ -f "${mig_dir}/.tik-complete" ]; then
+        tik_migration_validate_nested_backup "${mig_dir}/${nested_dir}" "${mig_dir}/${nested_manifest}" "${mig_dir}/${snap_dir}" ||
+            error "Migration backup nested-subvolume metadata is incomplete"
+        d_opt --question --no-wrap --cancel-label="No, Delete Backup" --title="Existing user backup detected" --text="These users can be restored to the new installation\n\nWould you like to use this backup?"
+        oldbackupyn=$?
+    else
+        log "[mig] incomplete backup found, deleting it before retry"
+        oldbackupyn=1
+    fi
     log "[mig] [oldbackupyn][${oldbackupyn}]"
     if [ "${oldbackupyn}" == 0 ]; then
         skipbackup=1
         migrate=1
         log "[mig] backup skipped, migration will use existing backup"
     else
-        prun-opt /usr/sbin/btrfs property set -f -ts ${mig_dir}/${snap_dir} ro false
-        for subsubvol in $(prun-opt /usr/sbin/btrfs subvolume list -o ${mig_dir}/${snap_dir} --sort=path | rev | cut -f1 -d' ' | rev | sed "s/^@//"); do
-            prun /usr/sbin/btrfs subvolume delete ${subsubvol}
-        done
-        prun-opt /usr/sbin/btrfs subvolume delete ${mig_dir}/${snap_dir}
+        if [ -d "${mig_dir}/${snap_dir}" ]; then
+            legacy_nested_subvolumes=()
+            tik_migration_list_nested_subvolumes "${mig_dir}/${snap_dir}" legacy_nested_subvolumes ||
+                error "Could not enumerate existing migration backup"
+            prun-opt /usr/sbin/btrfs property set -f -ts "${mig_dir}/${snap_dir}" ro false
+            for ((i=${#legacy_nested_subvolumes[@]} - 1; i >= 0; i--)); do
+                prun /usr/sbin/btrfs subvolume delete "${mig_dir}/${snap_dir}/${legacy_nested_subvolumes[i]}"
+            done
+            prun /usr/sbin/btrfs subvolume delete "${mig_dir}/${snap_dir}"
+        fi
+        if [ -d "${mig_dir}/${nested_dir}" ]; then
+            nested_backup_subvolumes=()
+            tik_migration_list_nested_subvolumes "${mig_dir}/${nested_dir}" nested_backup_subvolumes ||
+                error "Could not enumerate existing nested migration backups"
+            for ((i=${#nested_backup_subvolumes[@]} - 1; i >= 0; i--)); do
+                prun /usr/sbin/btrfs subvolume delete "${mig_dir}/${nested_dir}/${nested_backup_subvolumes[i]}"
+            done
+            prun-opt /usr/bin/rmdir "${mig_dir}/${nested_dir}"
+        fi
+        prun-opt /usr/bin/rm "${mig_dir}/${nested_manifest}"
+        prun-opt /usr/bin/rm "${mig_dir}/.tik-complete"
         prun-opt /usr/bin/rm ${mig_dir}/*.out
         prun-opt /usr/bin/rm ${mig_dir}/system-connections/*
         prun-opt /usr/bin/rmdir ${mig_dir}/system-connections
@@ -42,6 +181,16 @@ if [ ! -z "$(ls -A ${mig_dir})" ]; then
         prun-opt /usr/bin/rm -R ${mig_dir}/fprint/*
         prun-opt /usr/bin/rmdir ${mig_dir}/fprint
         prun-opt /usr/bin/rmdir ${mig_dir}/mnt
+    fi
+fi
+
+if [ "${TIK_MIG_ENCRYPTED}" -eq 1 ]; then
+    tik_migration_backup_close
+    if [ -z "${skipbackup:-}" ]; then
+        prun /usr/bin/rm -f "${mig_container}"
+        [ -z "${TIK_MIG_AUTH_FILE}" ] || /usr/bin/rm -f "${TIK_MIG_AUTH_FILE}"
+        TIK_MIG_ENCRYPTED=0
+        TIK_MIG_AUTH_FILE=""
     fi
 fi
 
@@ -98,6 +247,7 @@ if [ -z "${skipbackup}" ]; then
 
         # partition found, /home found, no known reason to not migrate, so ask the user
         if [ -z "${migrate}" ]; then
+            tik_close_progress
             d_opt --question --no-wrap --title="Backup users from the existing install?" --text="These users will be restored to the new installation."
             migrateyn=$?
             if [ "${migrateyn}" == 0 ]; then
@@ -112,51 +262,86 @@ if [ -z "${skipbackup}" ]; then
     fi
 
     if [ "${migrate}" == 1 ]; then
+        if d_opt --question --no-wrap --title="Encrypt Migration Backup?" \
+            --ok-label="Encrypt with FIDO2" --cancel-label="Use Plaintext Backup" \
+            --text="Protect the temporary migration backup with the connected FIDO2 token?"; then
+            migration_create_encrypted_backup
+        fi
+
         # We're migrating, lets go!
         # Check for existing snapshot from interrupted backup and delete if it exists boo#1224824
         tik_progress_step "Preparing /home snapshot" 35
+        prun /usr/bin/rm -f "${mig_dir}/.tik-complete"
         if [ -d "${TIK_ROOT_MNT}/home/${snap_dir}" ]; then
             prun /usr/sbin/btrfs subvolume delete "${TIK_ROOT_MNT}/home/${snap_dir}"
         fi
         prun /usr/sbin/btrfs subvolume snapshot -r "${TIK_ROOT_MNT}/home" "${TIK_ROOT_MNT}/home/${snap_dir}"
 
         tik_progress_step "Backing up /home" 45
-        (prun /usr/sbin/btrfs send "${TIK_ROOT_MNT}/home/${snap_dir}" | pv -f -F "# %b copied in %t %r" | prun /usr/sbin/btrfs receive ${mig_dir}) 2>&1 >/dev/null
+        (set -o pipefail; prun /usr/sbin/btrfs send "${TIK_ROOT_MNT}/home/${snap_dir}" | pv -f -F "# %b copied in %t %r" | prun /usr/sbin/btrfs receive "${mig_dir}") 2>&1 >/dev/null || error "Migration /home backup failed"
 
         tik_progress_step "Cleaning up snapshot" 55
         prun /usr/sbin/btrfs subvolume delete "${TIK_ROOT_MNT}/home/${snap_dir}"
 
         # Probe for subvolumes nested beneath /home and back them up also
-        if (prun-opt /usr/sbin/btrfs subvolume list -o "${TIK_ROOT_MNT}/home" | grep -q "ID "); then
-            prun /usr/sbin/btrfs property set -f -ts ${mig_dir}/${snap_dir} ro false
-            for subsubvol in $(prun-opt /usr/sbin/btrfs subvolume list -o "${TIK_ROOT_MNT}/home" --sort=path | rev | cut -f1 -d' ' | rev | sed 's/^@\/home//'); do
-                subsubvolname=$(basename $subsubvol)
-                subsubdirname=$(dirname $subsubvol)
-                prun /usr/sbin/btrfs subvolume snapshot -r "${TIK_ROOT_MNT}/home/${subsubvol}" "${TIK_ROOT_MNT}/home/${subsubvolname}"
+        nested_subvolumes=()
+        tik_migration_list_nested_subvolumes "${TIK_ROOT_MNT}/home" nested_subvolumes ||
+            error "Could not enumerate nested /home subvolumes"
+        if [ "${#nested_subvolumes[@]}" -gt 0 ]; then
+            nested_index=0
+            prun /usr/bin/mkdir -p "${mig_dir}/${nested_dir}"
+            prun /usr/bin/rm -f "${mig_dir}/${nested_manifest}"
+            for subsubvol in "${nested_subvolumes[@]}"; do
+                [ -n "${subsubvol}" ] && [ "${subsubvol#/}" = "${subsubvol}" ] &&
+                    [[ ! "${subsubvol}" =~ (^|/)\.\.($|/) ]] ||
+                    error "Unsafe nested /home subvolume path: ${subsubvol}"
+                backup_name="nested-${nested_index}"
+                staging_dir="$(prun /usr/bin/mktemp -d "${TIK_ROOT_MNT}/home/.tik-migration.XXXXXXXXXX")" ||
+                    error "Could not create migration snapshot staging directory"
+                staging_snapshot="${staging_dir}/${backup_name}"
+                prun /usr/sbin/btrfs subvolume snapshot -r "${TIK_ROOT_MNT}/home/${subsubvol}" "${staging_snapshot}"
 
                 tik_progress_step "Backing up containers" 65
-                (prun /usr/sbin/btrfs send "${TIK_ROOT_MNT}/home/${subsubvolname}" | pv -f -F "# %b copied in %t %r" | prun /usr/sbin/btrfs receive ${mig_dir}/${snap_dir}/${subsubdirname}) 2>&1 >/dev/null
+                if ! (set -o pipefail; prun /usr/sbin/btrfs send "${staging_snapshot}" | pv -f -F "# %b copied in %t %r" | prun /usr/sbin/btrfs receive "${mig_dir}/${nested_dir}") 2>&1 >/dev/null; then
+                    prun-opt /usr/sbin/btrfs subvolume delete "${staging_snapshot}"
+                    prun-opt /usr/bin/rmdir "${staging_dir}"
+                    error "Migration container backup failed"
+                fi
 
-                prun /usr/sbin/btrfs subvolume delete "${TIK_ROOT_MNT}/home/${subsubvolname}"
+                prun /usr/sbin/btrfs subvolume delete "${staging_snapshot}"
+                prun /usr/bin/rmdir "${staging_dir}"
+                (set -o pipefail; printf '%s\0%s\0' "${backup_name}" "${subsubvol}" |
+                    prun /usr/bin/tee -a "${mig_dir}/${nested_manifest}" >/dev/null) ||
+                    error "Migration nested-subvolume manifest could not be written"
+                nested_index=$((nested_index + 1))
             done
-            prun /usr/sbin/btrfs property set -f -ts ${mig_dir}/${snap_dir} ro true
         fi
 
         tik_progress_step "Exporting user/account data" 80
-        prun /usr/bin/awk -F'[/:]' '($3 >= 1000 && $3 != 65534)' "${TIK_ROOT_MNT}/etc/passwd" | prun /usr/bin/awk -F':' '{ $7="/bin/bash"; print };' OFS=':' | prun tee ${mig_dir}/passwd.out
-        prun /usr/bin/awk -F'[/:]' '($3 >= 1000 && $3 != 65534 && $3 != 65533)' "${TIK_ROOT_MNT}/etc/group" | prun tee ${mig_dir}/group.out
-        prun /usr/bin/awk -F'[/:]' '{if ($3 >= 1000 && $3 != 65534) print $1}' "${TIK_ROOT_MNT}/etc/passwd" | prun /usr/bin/grep -f - "${TIK_ROOT_MNT}/etc/shadow" | prun tee ${mig_dir}/shadow.out
+        (set -o pipefail; prun /usr/bin/awk -F'[/:]' '($3 >= 1000 && $3 != 65534)' "${TIK_ROOT_MNT}/etc/passwd" | prun /usr/bin/awk -F':' '{ $7="/bin/bash"; print };' OFS=':' | prun tee ${mig_dir}/passwd.out) || error "Migration passwd backup failed"
+        (set -o pipefail; prun /usr/bin/awk -F'[/:]' '($3 >= 1000 && $3 != 65534 && $3 != 65533)' "${TIK_ROOT_MNT}/etc/group" | prun tee ${mig_dir}/group.out) || error "Migration group backup failed"
+        (set -o pipefail; prun /usr/bin/awk -F'[/:]' '{if ($3 >= 1000 && $3 != 65534) print $1}' "${TIK_ROOT_MNT}/etc/passwd" | prun /usr/bin/grep -f - "${TIK_ROOT_MNT}/etc/shadow" | prun tee ${mig_dir}/shadow.out) || error "Migration shadow backup failed"
         prun /usr/bin/cp -a "${TIK_ROOT_MNT}/etc/subuid" ${mig_dir}/subuid
         prun /usr/bin/cp -a "${TIK_ROOT_MNT}/etc/subgid" ${mig_dir}/subgid
         # It's not guaranteed that the system will have existing network configs, custom localtime or AccountsService
-        prun-opt /usr/bin/cp -a "${TIK_ROOT_MNT}/etc/NetworkManager/system-connections" ${mig_dir}/system-connections
-        prun-opt /usr/bin/cp -a "${TIK_ROOT_MNT}/etc/localtime" ${mig_dir}/localtime
-        prun-opt /usr/bin/cp -a "${TIK_ROOT_MNT}/var/lib/AccountsService/users" ${mig_dir}/users
-        prun-opt /usr/bin/chmod 744 ${mig_dir}/users
-        prun-opt /usr/bin/cp -a "${TIK_ROOT_MNT}/var/lib/AccountsService/icons" ${mig_dir}/icons
-        prun-opt /usr/bin/cp -a "${TIK_ROOT_MNT}/var/lib/bluetooth" ${mig_dir}/bluetooth
-        prun-opt /usr/bin/cp -a "${TIK_ROOT_MNT}/var/lib/fprint" ${mig_dir}/fprint
-        prun-opt /usr/bin/cp -a "${TIK_ROOT_MNT}/etc/openvpn" ${mig_dir}/openvpn
+        tik_migration_copy_if_present "${TIK_ROOT_MNT}/etc/NetworkManager/system-connections" "${mig_dir}/system-connections"
+        tik_migration_copy_if_present "${TIK_ROOT_MNT}/etc/localtime" "${mig_dir}/localtime"
+        tik_migration_copy_if_present "${TIK_ROOT_MNT}/var/lib/AccountsService/users" "${mig_dir}/users"
+        [ ! -d "${mig_dir}/users" ] || prun /usr/bin/chmod 744 "${mig_dir}/users"
+        tik_migration_copy_if_present "${TIK_ROOT_MNT}/var/lib/AccountsService/icons" "${mig_dir}/icons"
+        tik_migration_copy_if_present "${TIK_ROOT_MNT}/var/lib/bluetooth" "${mig_dir}/bluetooth"
+        tik_migration_copy_if_present "${TIK_ROOT_MNT}/var/lib/fprint" "${mig_dir}/fprint"
+        tik_migration_copy_if_present "${TIK_ROOT_MNT}/etc/openvpn" "${mig_dir}/openvpn"
+
+        prun /usr/bin/touch "${mig_dir}/.tik-complete"
+        prun /usr/bin/sync
+        if [ "${TIK_MIG_ENCRYPTED}" -eq 1 ]; then
+            tik_migration_backup_close
+            tik_migration_backup_test_key "${TIK_MIG_AUTH_FILE}" || error "Migration recovery passphrase could not reopen the backup"
+            tik_migration_backup_test_fido2 || error "FIDO2 token could not reopen the migration backup"
+            prun /usr/bin/mv "${mig_partial}" "${mig_container}"
+            TIK_MIG_CONTAINER="${mig_container}"
+        fi
 
         tik_progress_step "Migration backup prepared" 100
     fi
