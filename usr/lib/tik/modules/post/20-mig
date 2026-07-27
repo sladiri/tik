@@ -20,6 +20,14 @@ EOF
 }
 
 if [ "${migrate}" == 1 ]; then
+    if [ "${TIK_MIG_ENCRYPTED:-0}" -eq 1 ] && ! /usr/bin/mountpoint -q "${mig_dir}"; then
+        if [ -n "${TIK_MIG_AUTH_FILE:-}" ]; then
+            tik_migration_backup_open "${TIK_MIG_AUTH_FILE}" || error "Encrypted migration backup could not be reopened"
+        else
+            tik_migration_backup_open || error "FIDO2 token could not reopen the encrypted migration backup"
+        fi
+    fi
+
     [ -f "${mig_dir}/.tik-complete" ] || error "Migration backup is incomplete"
 
     tik_target_mount "" "required"
@@ -82,6 +90,11 @@ if [ "${migrate}" == 1 ]; then
 
     prun /usr/bin/sync
     tik_unmount "${TIK_ROOT_MNT}/mnt"
+
+    if [ "${TIK_MIG_ENCRYPTED:-0}" -eq 1 ]; then
+        tik_migration_backup_close
+        TIK_MIG_RETIRE_PENDING=1
+    fi
 
     tik_progress_step "Migration restore complete" 100
 fi

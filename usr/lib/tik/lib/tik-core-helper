@@ -288,17 +288,26 @@ dump_image_repart_image() {
 dump_image_repart_self() {
     local image_target=$1
     local hidden_runtime=/run/tik-repart-hidden
+    local migration_mounted=0
     local repart_retval
 
     create_keyfile
     prun-opt rm -rf /etc/fstab.repart
     log "[dump_image_repart_self] self-deploying"
+    # Overmounting the parent does not detach child mounts, so hide the decrypted backup too.
+    if /usr/bin/mountpoint -q /var/lib/tik/mig; then
+        prun /usr/bin/umount /var/lib/tik/mig
+        migration_mounted=1
+    fi
     prun /usr/bin/mkdir -p "${hidden_runtime}"
     prun /usr/bin/mount --bind "${hidden_runtime}" /var/lib/tik
     prun-opt systemd-repart --no-pager --pretty=0 --empty=force --dry-run=no --key-file="${tik_keyfile}" --generate-fstab=/etc/fstab.repart "${image_target}" > >(d --progress --title="Installing ${TIK_OS_NAME}" --text="Deploying OS Image" --pulsate --auto-close --no-cancel --width=400)
     repart_retval=${retval}
     prun /usr/bin/umount /var/lib/tik
     prun /usr/bin/rmdir "${hidden_runtime}"
+    if [ "${migration_mounted}" -eq 1 ]; then
+        prun /usr/bin/mount -o nodev,nosuid,noexec,compress=zstd:1 /dev/mapper/tik-migration /var/lib/tik/mig
+    fi
     [ "${repart_retval}" -eq 0 ] || error "systemd-repart failed"
 }
 
