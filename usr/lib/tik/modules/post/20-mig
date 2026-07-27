@@ -3,6 +3,8 @@
 # SPDX-FileCopyrightText: Copyright 2024 Richard Brown
 # SPDX-FileCopyrightText: Copyright 2025 Tobias Görgens
 
+. "${tik_dir}/lib/tik-migration"
+
 writemigdesktop() {
     prun-opt /usr/bin/tee "$1/.config/autostart/aeon-mig-firstboot.desktop" << "EOF"
 [Desktop Entry]
@@ -18,6 +20,8 @@ EOF
 }
 
 if [ "${migrate}" == 1 ]; then
+    [ -f "${mig_dir}/.tik-complete" ] || error "Migration backup is incomplete"
+
     tik_target_mount "" "required"
 
     [ -n "${TIK_ROOT_MNT}" ] || error "MIGRATION FAILED: TIK_ROOT_MNT not set"
@@ -34,27 +38,27 @@ if [ "${migrate}" == 1 ]; then
     prun /usr/bin/systemd-repart --pretty 0 --root "${TIK_ROOT_MNT}" --dry-run=0 "${TIK_ROOT_DEV}"
 
     tik_progress_step "Restoring user/account data" 25
-    prun /usr/bin/cat "${mig_dir}/passwd.out" | prun /usr/bin/tee -a "${TIK_ROOT_MNT}/etc/passwd"
-    prun /usr/bin/cat "${mig_dir}/group.out"  | prun /usr/bin/tee -a "${TIK_ROOT_MNT}/etc/group"
-    prun /usr/bin/cat "${mig_dir}/shadow.out" | prun /usr/bin/tee -a "${TIK_ROOT_MNT}/etc/shadow"
+    (set -o pipefail; prun /usr/bin/cat "${mig_dir}/passwd.out" | prun /usr/bin/tee -a "${TIK_ROOT_MNT}/etc/passwd") || error "Migration passwd restore failed"
+    (set -o pipefail; prun /usr/bin/cat "${mig_dir}/group.out" | prun /usr/bin/tee -a "${TIK_ROOT_MNT}/etc/group") || error "Migration group restore failed"
+    (set -o pipefail; prun /usr/bin/cat "${mig_dir}/shadow.out" | prun /usr/bin/tee -a "${TIK_ROOT_MNT}/etc/shadow") || error "Migration shadow restore failed"
     prun /usr/bin/sed -i "/^wheel:/ s/$/$(head -n 1 "${mig_dir}/passwd.out" | awk -F'[/:]' '{print $1}')/" "${TIK_ROOT_MNT}/etc/group"
     prun /usr/bin/cp -a "${mig_dir}/subuid" "${TIK_ROOT_MNT}/etc/subuid"
     prun /usr/bin/cp -a "${mig_dir}/subgid" "${TIK_ROOT_MNT}/etc/subgid"
     # It's not guaranteed that the system will have existing network configs, localtime or AccountsService
-    prun-opt /usr/bin/cp -a "${mig_dir}/system-connections/"* "${TIK_ROOT_MNT}/etc/NetworkManager/system-connections"
-    prun-opt /usr/bin/cp -a "${mig_dir}/localtime" "${TIK_ROOT_MNT}/etc/localtime"
-    prun-opt /usr/bin/cp -a "${mig_dir}/users/"* "${TIK_ROOT_MNT}/var/lib/AccountsService/users"
-    prun-opt /usr/bin/cp -a "${mig_dir}/icons/"* "${TIK_ROOT_MNT}/var/lib/AccountsService/icons"
-    prun-opt /usr/bin/cp -a "${mig_dir}/bluetooth/"* "${TIK_ROOT_MNT}/var/lib/bluetooth"
-    prun-opt /usr/bin/cp -a "${mig_dir}/fprint/"* "${TIK_ROOT_MNT}/var/lib/fprint"
-    prun-opt /usr/bin/cp -a "${mig_dir}/openvpn/"* "${TIK_ROOT_MNT}/etc/openvpn"
+    tik_migration_restore_if_present "${mig_dir}/system-connections" "${TIK_ROOT_MNT}/etc/NetworkManager/system-connections"
+    tik_migration_restore_if_present "${mig_dir}/localtime" "${TIK_ROOT_MNT}/etc/localtime"
+    tik_migration_restore_if_present "${mig_dir}/users" "${TIK_ROOT_MNT}/var/lib/AccountsService/users"
+    tik_migration_restore_if_present "${mig_dir}/icons" "${TIK_ROOT_MNT}/var/lib/AccountsService/icons"
+    tik_migration_restore_if_present "${mig_dir}/bluetooth" "${TIK_ROOT_MNT}/var/lib/bluetooth"
+    tik_migration_restore_if_present "${mig_dir}/fprint" "${TIK_ROOT_MNT}/var/lib/fprint"
+    tik_migration_restore_if_present "${mig_dir}/openvpn" "${TIK_ROOT_MNT}/etc/openvpn"
 
     log "[mig] deleting existing /home subvolume under ${TIK_ROOT_MNT}/mnt"
     tik_progress_step "Removing existing /home" 35
     prun /usr/sbin/btrfs subvolume delete "${TIK_ROOT_MNT}/mnt/home"
 
     tik_progress_step "Restoring /home" 55
-    (prun /usr/sbin/btrfs send "${mig_dir}/${snap_dir}" | pv -f -F "# %b copied in %t %r" | prun /usr/sbin/btrfs receive "${TIK_ROOT_MNT}/mnt") 2>&1 >/dev/null
+    (set -o pipefail; prun /usr/sbin/btrfs send "${mig_dir}/${snap_dir}" | pv -f -F "# %b copied in %t %r" | prun /usr/sbin/btrfs receive "${TIK_ROOT_MNT}/mnt") 2>&1 >/dev/null || error "Migration /home restore failed"
 
     prun /usr/bin/mv "${TIK_ROOT_MNT}/mnt/${snap_dir}" "${TIK_ROOT_MNT}/mnt/home"
     prun /usr/sbin/btrfs property set -f -ts "${TIK_ROOT_MNT}/mnt/home" ro false
@@ -64,7 +68,7 @@ if [ "${migrate}" == 1 ]; then
         subsubdirname="$(dirname "$subsubvol" | awk -F "${mig_dir}/${snap_dir}" '{print $2}')"
 
         tik_progress_step "Restoring containers" 70
-        (prun /usr/sbin/btrfs send "${subsubvol}" | pv -f -F "# %b copied in %t %r" | prun /usr/sbin/btrfs receive "${TIK_ROOT_MNT}/mnt/home/${subsubdirname}") 2>&1 >/dev/null
+        (set -o pipefail; prun /usr/sbin/btrfs send "${subsubvol}" | pv -f -F "# %b copied in %t %r" | prun /usr/sbin/btrfs receive "${TIK_ROOT_MNT}/mnt/home/${subsubdirname}") 2>&1 >/dev/null || error "Migration nested-subvolume restore failed"
 
         prun /usr/sbin/btrfs property set -f -ts "${TIK_ROOT_MNT}/mnt/home/${subsubdirname}/${subsubvolname}" ro false
         prun-opt /usr/bin/sed -i 's/driver = "overlay"/driver = "btrfs"/g' "${TIK_ROOT_MNT}/mnt/etc/containers/storage.conf"
@@ -76,6 +80,7 @@ if [ "${migrate}" == 1 ]; then
         writemigdesktop "${userhome}"
     done
 
+    prun /usr/bin/sync
     tik_unmount "${TIK_ROOT_MNT}/mnt"
 
     tik_progress_step "Migration restore complete" 100

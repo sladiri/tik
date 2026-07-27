@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: Copyright 2026 SUSE LLC
+
+TIK_MIG_MOUNT="${TIK_MIG_MOUNT:-/var/lib/tik/mig}"
+
+tik_migration_copy_if_present() {
+    local source=$1
+    local destination=$2
+
+    if [ -e "${source}" ] || [ -L "${source}" ]; then
+        prun /usr/bin/cp -a "${source}" "${destination}"
+    fi
+}
+
+tik_migration_restore_if_present() {
+    local source=$1
+    local destination=$2
+
+    if [ -d "${source}" ] && [ ! -L "${source}" ]; then
+        prun /usr/bin/mkdir -p "${destination}"
+        prun /usr/bin/cp -a "${source}/." "${destination}"
+    elif [ -e "${source}" ] || [ -L "${source}" ]; then
+        prun /usr/bin/cp -a "${source}" "${destination}"
+    fi
+}

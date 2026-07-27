@@ -2,18 +2,23 @@
 # SPDX-FileCopyrightText: Copyright 2024 SUSE LLC
 # SPDX-FileCopyrightText: Copyright 2024 Richard Brown
 
-mig_dir=/var/lib/tik/mig
+. "${tik_dir}/lib/tik-migration"
+
+mig_dir="${TIK_MIG_MOUNT}"
 snap_dir=homebk
 home_size=0
 tik_stick_size=0
-if [ ! -d ${mig_dir} ]; then
-    prun /usr/bin/mkdir -p ${mig_dir}
-fi
+prun /usr/bin/mkdir -p "${mig_dir}"
 
-if [ ! -z "$(ls -A ${mig_dir})" ]; then
+if [ -n "$(/usr/bin/ls -A "${mig_dir}")" ]; then
     log "[mig] existing backup found"
-    d_opt --question --no-wrap --cancel-label="No, Delete Backup" --title="Existing user backup detected" --text="These users can be restored to the new installation\n\nWould you like to use this backup?"
-    oldbackupyn=$?
+    if [ -f "${mig_dir}/.tik-complete" ]; then
+        d_opt --question --no-wrap --cancel-label="No, Delete Backup" --title="Existing user backup detected" --text="These users can be restored to the new installation\n\nWould you like to use this backup?"
+        oldbackupyn=$?
+    else
+        log "[mig] incomplete backup found, deleting it before retry"
+        oldbackupyn=1
+    fi
     log "[mig] [oldbackupyn][${oldbackupyn}]"
     if [ "${oldbackupyn}" == 0 ]; then
         skipbackup=1
@@ -42,6 +47,7 @@ if [ ! -z "$(ls -A ${mig_dir})" ]; then
         prun-opt /usr/bin/rm -R ${mig_dir}/fprint/*
         prun-opt /usr/bin/rmdir ${mig_dir}/fprint
         prun-opt /usr/bin/rmdir ${mig_dir}/mnt
+        prun-opt /usr/bin/rm "${mig_dir}/.tik-complete"
     fi
 fi
 
@@ -98,6 +104,7 @@ if [ -z "${skipbackup}" ]; then
 
         # partition found, /home found, no known reason to not migrate, so ask the user
         if [ -z "${migrate}" ]; then
+            tik_close_progress
             d_opt --question --no-wrap --title="Backup users from the existing install?" --text="These users will be restored to the new installation."
             migrateyn=$?
             if [ "${migrateyn}" == 0 ]; then
@@ -115,13 +122,14 @@ if [ -z "${skipbackup}" ]; then
         # We're migrating, lets go!
         # Check for existing snapshot from interrupted backup and delete if it exists boo#1224824
         tik_progress_step "Preparing /home snapshot" 35
+        prun /usr/bin/rm -f "${mig_dir}/.tik-complete"
         if [ -d "${TIK_ROOT_MNT}/home/${snap_dir}" ]; then
             prun /usr/sbin/btrfs subvolume delete "${TIK_ROOT_MNT}/home/${snap_dir}"
         fi
         prun /usr/sbin/btrfs subvolume snapshot -r "${TIK_ROOT_MNT}/home" "${TIK_ROOT_MNT}/home/${snap_dir}"
 
         tik_progress_step "Backing up /home" 45
-        (prun /usr/sbin/btrfs send "${TIK_ROOT_MNT}/home/${snap_dir}" | pv -f -F "# %b copied in %t %r" | prun /usr/sbin/btrfs receive ${mig_dir}) 2>&1 >/dev/null
+        (set -o pipefail; prun /usr/sbin/btrfs send "${TIK_ROOT_MNT}/home/${snap_dir}" | pv -f -F "# %b copied in %t %r" | prun /usr/sbin/btrfs receive "${mig_dir}") 2>&1 >/dev/null || error "Migration /home backup failed"
 
         tik_progress_step "Cleaning up snapshot" 55
         prun /usr/sbin/btrfs subvolume delete "${TIK_ROOT_MNT}/home/${snap_dir}"
@@ -135,7 +143,7 @@ if [ -z "${skipbackup}" ]; then
                 prun /usr/sbin/btrfs subvolume snapshot -r "${TIK_ROOT_MNT}/home/${subsubvol}" "${TIK_ROOT_MNT}/home/${subsubvolname}"
 
                 tik_progress_step "Backing up containers" 65
-                (prun /usr/sbin/btrfs send "${TIK_ROOT_MNT}/home/${subsubvolname}" | pv -f -F "# %b copied in %t %r" | prun /usr/sbin/btrfs receive ${mig_dir}/${snap_dir}/${subsubdirname}) 2>&1 >/dev/null
+                (set -o pipefail; prun /usr/sbin/btrfs send "${TIK_ROOT_MNT}/home/${subsubvolname}" | pv -f -F "# %b copied in %t %r" | prun /usr/sbin/btrfs receive ${mig_dir}/${snap_dir}/${subsubdirname}) 2>&1 >/dev/null || error "Migration nested-subvolume backup failed"
 
                 prun /usr/sbin/btrfs subvolume delete "${TIK_ROOT_MNT}/home/${subsubvolname}"
             done
@@ -143,20 +151,23 @@ if [ -z "${skipbackup}" ]; then
         fi
 
         tik_progress_step "Exporting user/account data" 80
-        prun /usr/bin/awk -F'[/:]' '($3 >= 1000 && $3 != 65534)' "${TIK_ROOT_MNT}/etc/passwd" | prun /usr/bin/awk -F':' '{ $7="/bin/bash"; print };' OFS=':' | prun tee ${mig_dir}/passwd.out
-        prun /usr/bin/awk -F'[/:]' '($3 >= 1000 && $3 != 65534 && $3 != 65533)' "${TIK_ROOT_MNT}/etc/group" | prun tee ${mig_dir}/group.out
-        prun /usr/bin/awk -F'[/:]' '{if ($3 >= 1000 && $3 != 65534) print $1}' "${TIK_ROOT_MNT}/etc/passwd" | prun /usr/bin/grep -f - "${TIK_ROOT_MNT}/etc/shadow" | prun tee ${mig_dir}/shadow.out
+        (set -o pipefail; prun /usr/bin/awk -F'[/:]' '($3 >= 1000 && $3 != 65534)' "${TIK_ROOT_MNT}/etc/passwd" | prun /usr/bin/awk -F':' '{ $7="/bin/bash"; print };' OFS=':' | prun tee ${mig_dir}/passwd.out) || error "Migration passwd backup failed"
+        (set -o pipefail; prun /usr/bin/awk -F'[/:]' '($3 >= 1000 && $3 != 65534 && $3 != 65533)' "${TIK_ROOT_MNT}/etc/group" | prun tee ${mig_dir}/group.out) || error "Migration group backup failed"
+        (set -o pipefail; prun /usr/bin/awk -F'[/:]' '{if ($3 >= 1000 && $3 != 65534) print $1}' "${TIK_ROOT_MNT}/etc/passwd" | prun /usr/bin/grep -f - "${TIK_ROOT_MNT}/etc/shadow" | prun tee ${mig_dir}/shadow.out) || error "Migration shadow backup failed"
         prun /usr/bin/cp -a "${TIK_ROOT_MNT}/etc/subuid" ${mig_dir}/subuid
         prun /usr/bin/cp -a "${TIK_ROOT_MNT}/etc/subgid" ${mig_dir}/subgid
         # It's not guaranteed that the system will have existing network configs, custom localtime or AccountsService
-        prun-opt /usr/bin/cp -a "${TIK_ROOT_MNT}/etc/NetworkManager/system-connections" ${mig_dir}/system-connections
-        prun-opt /usr/bin/cp -a "${TIK_ROOT_MNT}/etc/localtime" ${mig_dir}/localtime
-        prun-opt /usr/bin/cp -a "${TIK_ROOT_MNT}/var/lib/AccountsService/users" ${mig_dir}/users
-        prun-opt /usr/bin/chmod 744 ${mig_dir}/users
-        prun-opt /usr/bin/cp -a "${TIK_ROOT_MNT}/var/lib/AccountsService/icons" ${mig_dir}/icons
-        prun-opt /usr/bin/cp -a "${TIK_ROOT_MNT}/var/lib/bluetooth" ${mig_dir}/bluetooth
-        prun-opt /usr/bin/cp -a "${TIK_ROOT_MNT}/var/lib/fprint" ${mig_dir}/fprint
-        prun-opt /usr/bin/cp -a "${TIK_ROOT_MNT}/etc/openvpn" ${mig_dir}/openvpn
+        tik_migration_copy_if_present "${TIK_ROOT_MNT}/etc/NetworkManager/system-connections" "${mig_dir}/system-connections"
+        tik_migration_copy_if_present "${TIK_ROOT_MNT}/etc/localtime" "${mig_dir}/localtime"
+        tik_migration_copy_if_present "${TIK_ROOT_MNT}/var/lib/AccountsService/users" "${mig_dir}/users"
+        [ ! -d "${mig_dir}/users" ] || prun /usr/bin/chmod 744 "${mig_dir}/users"
+        tik_migration_copy_if_present "${TIK_ROOT_MNT}/var/lib/AccountsService/icons" "${mig_dir}/icons"
+        tik_migration_copy_if_present "${TIK_ROOT_MNT}/var/lib/bluetooth" "${mig_dir}/bluetooth"
+        tik_migration_copy_if_present "${TIK_ROOT_MNT}/var/lib/fprint" "${mig_dir}/fprint"
+        tik_migration_copy_if_present "${TIK_ROOT_MNT}/etc/openvpn" "${mig_dir}/openvpn"
+
+        prun /usr/bin/touch "${mig_dir}/.tik-complete"
+        prun /usr/bin/sync
 
         tik_progress_step "Migration backup prepared" 100
     fi
