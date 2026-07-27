@@ -321,25 +321,72 @@ tik_mount_root() {
     fi
 }
 
+tik_is_safe_path() {
+    local path=$1
+
+    [ -n "${path}" ] && [ "${path#/}" != "${path}" ] || return 1
+    [[ ! "${path}" =~ (^|/)\.\.($|/) ]]
+}
+
+tik_rooted_path() {
+    local root=$1
+    local path=$2
+    local rooted
+
+    tik_is_safe_path "${path}" || return 1
+    root="$(/usr/bin/readlink -m "${root}")"
+    rooted="$(/usr/bin/readlink -m "${root%/}${path}")"
+    case "${rooted}" in
+        "${root}"|"${root}/"*) printf '%s' "${rooted}" ;;
+        *) return 1 ;;
+    esac
+}
+
+tik_are_safe_overlay_opts() {
+    local opts=$1
+    local opt path
+    local options=()
+    local paths=()
+
+    IFS=',' read -ra options <<< "${opts}"
+    for opt in "${options[@]}"; do
+        case "${opt}" in
+            lowerdir=*|upperdir=*|workdir=*)
+                IFS=':' read -ra paths <<< "${opt#*=}"
+                for path in "${paths[@]}"; do
+                    tik_is_safe_path "${path}" || return 1
+                done
+                ;;
+        esac
+    done
+}
+
 tik_is_safe_mount() {
     local spec=$1
     local mp=$2
     local fstype=$3
+    local opts=${4:-}
 
-    # Require absolute mountpoints
-    if [ -z "${mp}" ] || [ "${mp#"/"}" = "${mp}" ]; then
-        return 1
-    fi
-
-    # Basic path traversal guard
-    if echo "${mp}" | grep -qE '(^|/)\.\.($|/)'; then
-        return 1
-    fi
+    tik_is_safe_path "${mp}" || return 1
 
     # Do not allow overriding the root mount or pseudo filesystems
     case "${mp}" in
         "/"|"/proc"|"/sys"|"/dev"|"/run"|"/tmp")
             return 1
+            ;;
+    esac
+
+    if tik_is_opt_set "${opts}" bind || tik_is_opt_set "${opts}" rbind; then
+        [ "${fstype}" = none ] || return 1
+        tik_is_safe_path "${spec}" || return 1
+    fi
+
+    case "${fstype}" in
+        none)
+            tik_is_safe_path "${spec}" || return 1
+            ;;
+        overlay)
+            tik_are_safe_overlay_opts "${opts}" || return 1
             ;;
     esac
 
@@ -349,12 +396,40 @@ tik_is_safe_mount() {
 tik_rewrite_overlay_opts() {
     local opts="$1"
     local root="$2"
+    local opt name path rooted
+    local options=()
+    local paths=()
+    local rewritten=()
+    local rewritten_paths=()
 
-    opts="$(echo "$opts" | sed -E "s#lowerdir=/#lowerdir=${root}/#g; s#upperdir=/#upperdir=${root}/#g; s#workdir=/#workdir=${root}/#g")"
-    opts="$(echo "$opts" | sed -E "s#lowerdir=${root}//#lowerdir=${root}/#g; s#upperdir=${root}//#upperdir=${root}/#g; s#workdir=${root}//#workdir=${root}/#g")"
-    opts="$(echo "$opts" | sed -E "s#lowerdir=(${root}/[^,]*):/#lowerdir=\1:${root}/#g")"
+    tik_are_safe_overlay_opts "${opts}" || {
+        error "Unsafe overlay mount options: ${opts}"
+        return 1
+    }
 
-    echo "$opts"
+    IFS=',' read -ra options <<< "${opts}"
+    for opt in "${options[@]}"; do
+        case "${opt}" in
+            lowerdir=*|upperdir=*|workdir=*)
+                name="${opt%%=*}"
+                IFS=':' read -ra paths <<< "${opt#*=}"
+                rewritten_paths=()
+                for path in "${paths[@]}"; do
+                    rooted="$(tik_rooted_path "${root}" "${path}")" || {
+                        error "Unsafe overlay path: ${path}"
+                        return 1
+                    }
+                    rewritten_paths+=("${rooted}")
+                done
+                rewritten+=("${name}=$(IFS=:; printf '%s' "${rewritten_paths[*]}")")
+                ;;
+            *)
+                rewritten+=("${opt}")
+                ;;
+        esac
+    done
+
+    (IFS=','; printf '%s\n' "${rewritten[*]}")
 }
 
 tik_is_opt_set() {
@@ -371,6 +446,8 @@ tik_override_mountpoint() {
 
     local replaced=0
     local line spec cur_mp rest
+
+    [ -r "${fstab}" ] || error "Cannot read fstab ${fstab}"
 
     {
         while IFS= read -r line || [ -n "${line}" ]; do
@@ -398,7 +475,7 @@ tik_override_mountpoint() {
             fi
 
             printf '%s\n' "${line}"
-        done < <(prun /usr/bin/cat "${fstab}")
+        done < "${fstab}"
 
         # If not replaced, append new entry
         if [ "${replaced}" -eq 0 ]; then
@@ -407,6 +484,7 @@ tik_override_mountpoint() {
     } | prun /usr/bin/tee "${tmp}" >/dev/null
 
     prun /usr/bin/cp -a "${tmp}" "${fstab}"
+    prun /usr/bin/chmod 0644 "${fstab}"
     prun /usr/bin/rm -f "${tmp}"
 }
 
@@ -433,6 +511,29 @@ tik_fstab_assemble() {
     if [ -f "${fstab_repart}" ]; then
         log "[tik_fstab_assemble] using ${fstab_repart} as base fstab"
         prun /usr/bin/cp -a "${fstab_repart}" "${assembled}"
+        prun /usr/bin/chmod 0644 "${assembled}"
+
+        # systemd-repart only generates block mounts; retain image-defined
+        # self-bind and overlay mounts such as Aeon's writable /etc setup.
+        if [ -f "${fstab}" ]; then
+            [ -r "${fstab}" ] || error "Cannot read fstab ${fstab}"
+            while IFS= read -r line || [ -n "${line}" ]; do
+                tik_fstab_read_entry "${line}" || continue
+                tik_is_safe_mount "${TIK_FSTAB_SPEC}" "${TIK_FSTAB_MP}" "${TIK_FSTAB_FSTYPE}" "${TIK_FSTAB_OPTS}" || continue
+                case "${TIK_FSTAB_FSTYPE}" in
+                    none)
+                        [ "${TIK_FSTAB_SPEC}" = "${TIK_FSTAB_MP}" ] || continue
+                        if ! tik_is_opt_set "${TIK_FSTAB_OPTS}" bind && ! tik_is_opt_set "${TIK_FSTAB_OPTS}" rbind; then
+                            continue
+                        fi
+                        tik_override_mountpoint "${assembled}" "${TIK_FSTAB_MP}" "${line}"
+                        ;;
+                    overlay)
+                        tik_override_mountpoint "${assembled}" "${TIK_FSTAB_MP}" "${line}"
+                        ;;
+                esac
+            done < "${fstab}"
+        fi
     elif [ -f "${fstab}" ]; then
         log "[tik_fstab_assemble] using ${fstab} as base fstab"
         prun /usr/bin/cp -a "${fstab}" "${assembled}"
@@ -443,36 +544,37 @@ tik_fstab_assemble() {
 EOF
     fi
 
+    prun /usr/bin/chmod 0644 "${assembled}"
+
     # Apply /etc/fstab.tik if present
     if [ -f "${fstab_tik}" ]; then
         log "[tik_fstab_assemble] found ${fstab_tik}, applying overrides into ${assembled}"
 
-        while IFS= read -r line; do
+        [ -r "${fstab_tik}" ] || error "Cannot read fstab ${fstab_tik}"
+        while IFS= read -r line || [ -n "${line}" ]; do
             line="${line#"${line%%[![:space:]]*}"}"
             [ -z "${line}" ] && continue
             [[ "${line}" = \#* ]] && continue
 
-            set -- ${line}
-            local spec="$1"
-            local mp="$2"
-            local fstype="$3"
+            tik_fstab_read_entry "${line}" || continue
+            local spec="${TIK_FSTAB_SPEC}"
+            local mp="${TIK_FSTAB_MP}"
+            local fstype="${TIK_FSTAB_FSTYPE}"
+            local opts="${TIK_FSTAB_OPTS}"
 
-            [ -z "${spec}" ] && continue
-            [ -z "${mp}" ] && continue
-            [ -z "${fstype}" ] && continue
-
-            if ! tik_is_safe_mount "${spec}" "${mp}" "${fstype}"; then
+            if ! tik_is_safe_mount "${spec}" "${mp}" "${fstype}" "${opts}"; then
                 log "[tik_fstab_assemble] skipping unsafe fstab.tik entry: ${line}"
                 continue
             fi
 
             tik_override_mountpoint "${assembled}" "${mp}" "${line}"
             log "[tik_fstab_assemble] applied override/append for ${mp}"
-        done < <(prun /usr/bin/cat "${fstab_tik}")
+        done < "${fstab_tik}"
     else
         log "[tik_fstab_assemble] no ${fstab_tik} found, not applying tik overrides"
     fi
 
+    prun /usr/bin/chmod 0644 "${assembled}"
     echo "${assembled}"
 }
 
@@ -518,7 +620,8 @@ tik_mount_from_fstab() {
 
     log "[tik_mount_from_fstab] reading ${fstab}"
 
-    while IFS= read -r line; do
+    [ -r "${fstab}" ] || error "Cannot read fstab ${fstab}"
+    while IFS= read -r line || [ -n "${line}" ]; do
         if ! tik_fstab_read_entry "${line}"; then
             continue
         fi
@@ -531,17 +634,34 @@ tik_mount_from_fstab() {
         [ "${mp}" = "/" ] && continue
         [ "${fstype}" = "swap" ] && continue
 
+        if ! tik_is_safe_mount "${spec}" "${mp}" "${fstype}" "${opts}"; then
+            log "[tik_mount_from_fstab] skipping unsafe entry: ${line}"
+            continue
+        fi
+
         case "${fstype}" in
             proc|sysfs|devtmpfs|devpts|tmpfs|cgroup|cgroup2|securityfs|efivarfs)
                 continue
                 ;;
         esac
 
-        local target="${mnt}${mp}"
+        local target
+        target="$(tik_rooted_path "${mnt}" "${mp}")" || {
+            log "[tik_mount_from_fstab] skipping mountpoint outside target root: ${line}"
+            continue
+        }
 
         if [ "${fstype}" = "none" ] && (tik_is_opt_set "${opts}" "bind" || tik_is_opt_set "${opts}" "rbind"); then
-            local src="${mnt}${spec}"
+            local src
+            src="$(tik_rooted_path "${mnt}" "${spec}")" || {
+                log "[tik_mount_from_fstab] skipping bind source outside target root: ${line}"
+                continue
+            }
             tik_mount "${src}" "${target}" "${opts}" "none"
+
+        elif [ "${fstype}" = "none" ]; then
+            log "[tik_mount_from_fstab] skipping non-bind none entry: ${line}"
+            continue
 
         elif [ "${fstype}" = "overlay" ]; then
             tik_mount "overlay" "${target}" "${opts}" "overlay" "TIK_MOUNTED_POINTS" "${mnt}"
@@ -560,7 +680,7 @@ tik_mount_from_fstab() {
                 tik_mount "${spec}" "${target}" "" "${fstype}"
             fi
         fi
-    done < <(prun /usr/bin/cat "${fstab}")
+    done < "${fstab}"
 }
 
 tik_mount_pseudofs() {
