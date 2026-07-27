@@ -6,6 +6,8 @@
 
 mig_dir="${TIK_MIG_MOUNT}"
 snap_dir=homebk
+nested_dir=nested
+nested_manifest=nested.paths
 home_size=0
 tik_stick_size=0
 prun /usr/bin/mkdir -p "${mig_dir}"
@@ -13,6 +15,8 @@ prun /usr/bin/mkdir -p "${mig_dir}"
 if [ -n "$(/usr/bin/ls -A "${mig_dir}")" ]; then
     log "[mig] existing backup found"
     if [ -f "${mig_dir}/.tik-complete" ]; then
+        tik_migration_validate_nested_backup "${mig_dir}/${nested_dir}" "${mig_dir}/${nested_manifest}" "${mig_dir}/${snap_dir}" ||
+            error "Migration backup nested-subvolume metadata is incomplete"
         d_opt --question --no-wrap --cancel-label="No, Delete Backup" --title="Existing user backup detected" --text="These users can be restored to the new installation\n\nWould you like to use this backup?"
         oldbackupyn=$?
     else
@@ -25,11 +29,26 @@ if [ -n "$(/usr/bin/ls -A "${mig_dir}")" ]; then
         migrate=1
         log "[mig] backup skipped, migration will use existing backup"
     else
-        prun-opt /usr/sbin/btrfs property set -f -ts ${mig_dir}/${snap_dir} ro false
-        for subsubvol in $(prun-opt /usr/sbin/btrfs subvolume list -o ${mig_dir}/${snap_dir} --sort=path | rev | cut -f1 -d' ' | rev | sed "s/^@//"); do
-            prun /usr/sbin/btrfs subvolume delete ${subsubvol}
-        done
-        prun-opt /usr/sbin/btrfs subvolume delete ${mig_dir}/${snap_dir}
+        if [ -d "${mig_dir}/${snap_dir}" ]; then
+            legacy_nested_subvolumes=()
+            tik_migration_list_nested_subvolumes "${mig_dir}/${snap_dir}" legacy_nested_subvolumes ||
+                error "Could not enumerate existing migration backup"
+            prun-opt /usr/sbin/btrfs property set -f -ts "${mig_dir}/${snap_dir}" ro false
+            for ((i=${#legacy_nested_subvolumes[@]} - 1; i >= 0; i--)); do
+                prun /usr/sbin/btrfs subvolume delete "${mig_dir}/${snap_dir}/${legacy_nested_subvolumes[i]}"
+            done
+            prun /usr/sbin/btrfs subvolume delete "${mig_dir}/${snap_dir}"
+        fi
+        if [ -d "${mig_dir}/${nested_dir}" ]; then
+            nested_backup_subvolumes=()
+            tik_migration_list_nested_subvolumes "${mig_dir}/${nested_dir}" nested_backup_subvolumes ||
+                error "Could not enumerate existing nested migration backups"
+            for ((i=${#nested_backup_subvolumes[@]} - 1; i >= 0; i--)); do
+                prun /usr/sbin/btrfs subvolume delete "${mig_dir}/${nested_dir}/${nested_backup_subvolumes[i]}"
+            done
+            prun-opt /usr/bin/rmdir "${mig_dir}/${nested_dir}"
+        fi
+        prun-opt /usr/bin/rm "${mig_dir}/${nested_manifest}"
         prun-opt /usr/bin/rm ${mig_dir}/*.out
         prun-opt /usr/bin/rm ${mig_dir}/system-connections/*
         prun-opt /usr/bin/rmdir ${mig_dir}/system-connections
@@ -135,19 +154,37 @@ if [ -z "${skipbackup}" ]; then
         prun /usr/sbin/btrfs subvolume delete "${TIK_ROOT_MNT}/home/${snap_dir}"
 
         # Probe for subvolumes nested beneath /home and back them up also
-        if (prun-opt /usr/sbin/btrfs subvolume list -o "${TIK_ROOT_MNT}/home" | grep -q "ID "); then
-            prun /usr/sbin/btrfs property set -f -ts ${mig_dir}/${snap_dir} ro false
-            for subsubvol in $(prun-opt /usr/sbin/btrfs subvolume list -o "${TIK_ROOT_MNT}/home" --sort=path | rev | cut -f1 -d' ' | rev | sed 's/^@\/home//'); do
-                subsubvolname=$(basename $subsubvol)
-                subsubdirname=$(dirname $subsubvol)
-                prun /usr/sbin/btrfs subvolume snapshot -r "${TIK_ROOT_MNT}/home/${subsubvol}" "${TIK_ROOT_MNT}/home/${subsubvolname}"
+        nested_subvolumes=()
+        tik_migration_list_nested_subvolumes "${TIK_ROOT_MNT}/home" nested_subvolumes ||
+            error "Could not enumerate nested /home subvolumes"
+        if [ "${#nested_subvolumes[@]}" -gt 0 ]; then
+            nested_index=0
+            prun /usr/bin/mkdir -p "${mig_dir}/${nested_dir}"
+            prun /usr/bin/rm -f "${mig_dir}/${nested_manifest}"
+            for subsubvol in "${nested_subvolumes[@]}"; do
+                [ -n "${subsubvol}" ] && [ "${subsubvol#/}" = "${subsubvol}" ] &&
+                    [[ ! "${subsubvol}" =~ (^|/)\.\.($|/) ]] ||
+                    error "Unsafe nested /home subvolume path: ${subsubvol}"
+                backup_name="nested-${nested_index}"
+                staging_dir="$(prun /usr/bin/mktemp -d "${TIK_ROOT_MNT}/home/.tik-migration.XXXXXXXXXX")" ||
+                    error "Could not create migration snapshot staging directory"
+                staging_snapshot="${staging_dir}/${backup_name}"
+                prun /usr/sbin/btrfs subvolume snapshot -r "${TIK_ROOT_MNT}/home/${subsubvol}" "${staging_snapshot}"
 
                 tik_progress_step "Backing up containers" 65
-                (set -o pipefail; prun /usr/sbin/btrfs send "${TIK_ROOT_MNT}/home/${subsubvolname}" | pv -f -F "# %b copied in %t %r" | prun /usr/sbin/btrfs receive ${mig_dir}/${snap_dir}/${subsubdirname}) 2>&1 >/dev/null || error "Migration nested-subvolume backup failed"
+                if ! (set -o pipefail; prun /usr/sbin/btrfs send "${staging_snapshot}" | pv -f -F "# %b copied in %t %r" | prun /usr/sbin/btrfs receive "${mig_dir}/${nested_dir}") 2>&1 >/dev/null; then
+                    prun-opt /usr/sbin/btrfs subvolume delete "${staging_snapshot}"
+                    prun-opt /usr/bin/rmdir "${staging_dir}"
+                    error "Migration container backup failed"
+                fi
 
-                prun /usr/sbin/btrfs subvolume delete "${TIK_ROOT_MNT}/home/${subsubvolname}"
+                prun /usr/sbin/btrfs subvolume delete "${staging_snapshot}"
+                prun /usr/bin/rmdir "${staging_dir}"
+                (set -o pipefail; printf '%s\0%s\0' "${backup_name}" "${subsubvol}" |
+                    prun /usr/bin/tee -a "${mig_dir}/${nested_manifest}" >/dev/null) ||
+                    error "Migration nested-subvolume manifest could not be written"
+                nested_index=$((nested_index + 1))
             done
-            prun /usr/sbin/btrfs property set -f -ts ${mig_dir}/${snap_dir} ro true
         fi
 
         tik_progress_step "Exporting user/account data" 80

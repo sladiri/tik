@@ -23,3 +23,105 @@ tik_migration_restore_if_present() {
         prun /usr/bin/cp -a "${source}" "${destination}"
     fi
 }
+
+tik_migration_list_nested_subvolumes() {
+    local root=$1
+    local -n output_paths=$2
+    local candidate_id fs_root id line mount_target path prefix relative root_path target_path list_file
+
+    mount_target="$(prun /usr/bin/findmnt --noheadings --output TARGET --target "${root}")" || return 1
+    fs_root="$(prun /usr/bin/findmnt --noheadings --output FSROOT --target "${root}")" || return 1
+    root_path="$(/usr/bin/readlink -m "${root}")"
+    target_path="$(/usr/bin/readlink -m "${mount_target}")"
+    if [ "${target_path}" = / ]; then
+        relative="${root_path#/}"
+    else
+        case "${root_path}" in
+            "${target_path}") relative="" ;;
+            "${target_path}/"*) relative="${root_path#"${target_path}/"}" ;;
+            *) return 1 ;;
+        esac
+    fi
+    prefix="${fs_root#/}"
+    [ -z "${relative}" ] || prefix="${prefix:+${prefix}/}${relative}"
+
+    list_file="$(/usr/bin/mktemp /tmp/tik-subvolumes.XXXXXXXXXX)" || return 1
+    prun /usr/sbin/btrfs subvolume list "${root}" --sort=path >"${list_file}" || {
+        /usr/bin/rm -f "${list_file}"
+        return 1
+    }
+
+    output_paths=()
+    while IFS= read -r line; do
+        case "${line}" in
+            *" path "*)
+                id="${line#ID }"
+                id="${id%% *}"
+                path="${line#* path }"
+                if [ -n "${prefix}" ]; then
+                    case "${path}" in
+                        "${prefix}/"*) path="${path#"${prefix}/"}" ;;
+                    esac
+                fi
+                [ -d "${root_path}/${path}" ] || continue
+                candidate_id="$(prun /usr/sbin/btrfs inspect-internal rootid "${root_path}/${path}")" || return 1
+                [ "${candidate_id}" = "${id}" ] || continue
+                output_paths+=("${path}")
+                ;;
+        esac
+    done <"${list_file}"
+    /usr/bin/rm -f "${list_file}"
+}
+
+tik_migration_validate_nested_backup() {
+    local root=$1
+    local manifest=$2
+    local legacy_root=${3:-}
+    local actual actual_name backup_name relative seen found i
+    local fields=()
+    local paths=()
+    local expected_names=()
+    local expected_paths=()
+
+    if [ ! -e "${manifest}" ]; then
+        [ ! -e "${root}" ] || return 1
+        if [ -n "${legacy_root}" ] && [ -d "${legacy_root}" ]; then
+            tik_migration_list_nested_subvolumes "${legacy_root}" paths || return 1
+            [ "${#paths[@]}" -eq 0 ] || return 1
+        fi
+        return 0
+    fi
+
+    [ -f "${manifest}" ] && [ -d "${root}" ] || return 1
+    mapfile -d '' -t fields <"${manifest}" || return 1
+    [ "${#fields[@]}" -gt 0 ] && [ "$(( ${#fields[@]} % 2 ))" -eq 0 ] || return 1
+
+    for ((i=0; i < ${#fields[@]}; i+=2)); do
+        backup_name="${fields[i]}"
+        relative="${fields[i + 1]}"
+        [[ "${backup_name}" =~ ^nested-[0-9]+$ ]] || return 1
+        [ -n "${relative}" ] && [ "${relative#/}" = "${relative}" ] &&
+            [[ ! "${relative}" =~ (^|/)\.\.($|/) ]] || return 1
+        for seen in "${expected_names[@]}"; do
+            [ "${seen}" != "${backup_name}" ] || return 1
+        done
+        for seen in "${expected_paths[@]}"; do
+            [ "${seen}" != "${relative}" ] || return 1
+        done
+        [ -d "${root}/${backup_name}" ] || return 1
+        expected_names+=("${backup_name}")
+        expected_paths+=("${relative}")
+    done
+
+    tik_migration_list_nested_subvolumes "${root}" paths || return 1
+    [ "${#paths[@]}" -eq "${#expected_names[@]}" ] || return 1
+    for actual in "${paths[@]}"; do
+        actual_name="${actual##*/}"
+        [ "${actual}" = "${actual_name}" ] || return 1
+        found=0
+        for backup_name in "${expected_names[@]}"; do
+            [ "${backup_name}" != "${actual_name}" ] || found=1
+        done
+        [ "${found}" -eq 1 ] || return 1
+    done
+}

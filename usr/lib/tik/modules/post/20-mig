@@ -21,6 +21,8 @@ EOF
 
 if [ "${migrate}" == 1 ]; then
     [ -f "${mig_dir}/.tik-complete" ] || error "Migration backup is incomplete"
+    tik_migration_validate_nested_backup "${mig_dir}/nested" "${mig_dir}/nested.paths" "${mig_dir}/${snap_dir}" ||
+        error "Migration backup nested-subvolume metadata is incomplete"
 
     tik_target_mount "" "required"
 
@@ -63,16 +65,44 @@ if [ "${migrate}" == 1 ]; then
     prun /usr/bin/mv "${TIK_ROOT_MNT}/mnt/${snap_dir}" "${TIK_ROOT_MNT}/mnt/home"
     prun /usr/sbin/btrfs property set -f -ts "${TIK_ROOT_MNT}/mnt/home" ro false
 
-    for subsubvol in $(prun-opt /usr/sbin/btrfs subvolume list -o "${mig_dir}/${snap_dir}" --sort=path | rev | cut -f1 -d' ' | rev | sed 's/^@//'); do
-        subsubvolname="$(basename "$subsubvol")"
-        subsubdirname="$(dirname "$subsubvol" | awk -F "${mig_dir}/${snap_dir}" '{print $2}')"
+    nested_manifest="${mig_dir}/nested.paths"
+    if [ -f "${nested_manifest}" ]; then
+        exec 3<"${nested_manifest}" || error "Migration nested-subvolume manifest could not be opened"
+        while IFS= read -r -d '' backup_name <&3; do
+            IFS= read -r -d '' subsubvol <&3 || error "Migration nested-subvolume manifest is truncated"
+            [[ "${backup_name}" =~ ^nested-[0-9]+$ ]] ||
+                error "Invalid migration backup subvolume name: ${backup_name}"
+            [ -n "${subsubvol}" ] && [ "${subsubvol#/}" = "${subsubvol}" ] &&
+                [[ ! "${subsubvol}" =~ (^|/)\.\.($|/) ]] ||
+                error "Unsafe migration subvolume path: ${subsubvol}"
 
-        tik_progress_step "Restoring containers" 70
-        (set -o pipefail; prun /usr/sbin/btrfs send "${subsubvol}" | pv -f -F "# %b copied in %t %r" | prun /usr/sbin/btrfs receive "${TIK_ROOT_MNT}/mnt/home/${subsubdirname}") 2>&1 >/dev/null || error "Migration nested-subvolume restore failed"
+            subsubvolname="$(basename -- "${subsubvol}")"
+            subsubdirname="$(dirname -- "${subsubvol}")"
+            [ "${subsubdirname}" = "." ] && subsubdirname=""
+            restore_dir="$(tik_rooted_path "${TIK_ROOT_MNT}/mnt/home" "/${subsubdirname}")" ||
+                error "Unsafe migration restore directory: ${subsubdirname}"
+            target_subvolume="${restore_dir}/${subsubvolname}"
+            [ ! -e "${target_subvolume}" ] && [ ! -L "${target_subvolume}" ] ||
+                error "Migration restore target already exists: ${subsubvol}"
+            prun /usr/bin/mkdir -p "${restore_dir}"
+            restore_staging="$(prun /usr/bin/mktemp -d "${restore_dir}/.tik-migration.XXXXXXXXXX")" ||
+                error "Could not create migration restore staging directory"
+            restored_subvolume="${restore_staging}/${backup_name}"
 
-        prun /usr/sbin/btrfs property set -f -ts "${TIK_ROOT_MNT}/mnt/home/${subsubdirname}/${subsubvolname}" ro false
-        prun-opt /usr/bin/sed -i 's/driver = "overlay"/driver = "btrfs"/g' "${TIK_ROOT_MNT}/mnt/etc/containers/storage.conf"
-    done
+            tik_progress_step "Restoring containers" 70
+            if ! (set -o pipefail; prun /usr/sbin/btrfs send "${mig_dir}/nested/${backup_name}" | pv -f -F "# %b copied in %t %r" | prun /usr/sbin/btrfs receive "${restore_staging}") 2>&1 >/dev/null; then
+                prun-opt /usr/sbin/btrfs subvolume delete "${restored_subvolume}"
+                prun-opt /usr/bin/rmdir "${restore_staging}"
+                error "Migration container restore failed"
+            fi
+
+            prun /usr/sbin/btrfs property set -f -ts "${restored_subvolume}" ro false
+            prun /usr/bin/mv "${restored_subvolume}" "${target_subvolume}"
+            prun /usr/bin/rmdir "${restore_staging}"
+            prun-opt /usr/bin/sed -i 's/driver = "overlay"/driver = "btrfs"/g' "${TIK_ROOT_MNT}/mnt/etc/containers/storage.conf"
+        done
+        exec 3<&-
+    fi
     tik_mount "${TIK_ROOT_DEV}" "home" "compress=zstd:1,subvol=/@/home"
 
     tik_progress_step "Writing firstboot autostart entries" 90
