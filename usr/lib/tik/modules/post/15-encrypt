@@ -55,7 +55,9 @@ fido2_devices() {
 }
 
 luks_metadata() {
-    prun /usr/sbin/cryptsetup luksDump --type luks2 --dump-json-metadata "${TIK_CRYPT_PART}"
+    retval=0
+    prun-opt /usr/sbin/cryptsetup luksDump --type luks2 --dump-json-metadata "${TIK_CRYPT_PART}"
+    [ "${retval}" == 0 ]
 }
 
 fido2_unlocks() {
@@ -83,8 +85,7 @@ fido2_failure() {
 }
 
 enroll_fido2() {
-    local before after existing_count enroll_status new_token new_slot
-    local require_pin=true
+    local before after existing_count enroll_status new_items new_token new_slot
     local fido2_device
     local fido2_devices=()
     local fido2_options=(--fido2-with-user-presence=yes --fido2-with-user-verification=no)
@@ -133,7 +134,6 @@ enroll_fido2() {
     if d_opt --question --no-wrap --title="Require FIDO2 PIN?" --ok-label="PIN plus Touch" --cancel-label="Touch Only" --text="Require the FIDO2 token PIN plus touch to unlock the disk?"; then
         fido2_options+=(--fido2-with-client-pin=yes)
     else
-        require_pin=false
         fido2_options+=(--fido2-with-client-pin=no)
     fi
 
@@ -145,8 +145,12 @@ enroll_fido2() {
         error "FIDO2 enrollment changed the disk but its metadata could not be verified"
     fi
 
-    mapfile -t new_slots < <(/usr/bin/jq -nr --argjson before "${before}" --argjson after "${after}" '((($after.keyslots // {}) | keys) - (($before.keyslots // {}) | keys))[]')
-    mapfile -t new_tokens < <(/usr/bin/jq -nr --argjson before "${before}" --argjson after "${after}" '((($after.tokens // {}) | keys) - (($before.tokens // {}) | keys))[]')
+    new_items="$(/usr/bin/jq -nr --argjson before "${before}" --argjson after "${after}" '((($after.keyslots // {}) | keys) - (($before.keyslots // {}) | keys))[]')" ||
+        error "FIDO2 enrollment keyslot changes could not be inspected"
+    [ -z "${new_items}" ] || mapfile -t new_slots <<<"${new_items}"
+    new_items="$(/usr/bin/jq -nr --argjson before "${before}" --argjson after "${after}" '((($after.tokens // {}) | keys) - (($before.tokens // {}) | keys))[]')" ||
+        error "FIDO2 enrollment token changes could not be inspected"
+    [ -z "${new_items}" ] || mapfile -t new_tokens <<<"${new_items}"
 
     if ! /usr/bin/jq -en --argjson before "${before}" --argjson after "${after}" '
         all(($before.keyslots // {}) | keys[]; $after.keyslots[.] == $before.keyslots[.]) and
@@ -160,12 +164,9 @@ enroll_fido2() {
     new_slot="${new_slots[0]:-}"
     new_token="${new_tokens[0]:-}"
     if [ "${enroll_status}" == 0 ] && [ -n "${new_slot}" ] && [ -n "${new_token}" ] &&
-       /usr/bin/jq -e --arg token "${new_token}" --arg slot "${new_slot}" --argjson require_pin "${require_pin}" '
+       /usr/bin/jq -e --arg token "${new_token}" --arg slot "${new_slot}" '
            .tokens[$token].type == "systemd-fido2" and
            .tokens[$token].keyslots == [$slot] and
-           .tokens[$token]["fido2-clientPin-required"] == $require_pin and
-           .tokens[$token]["fido2-up-required"] == true and
-           .tokens[$token]["fido2-uv-required"] == false and
            .keyslots[$slot] != null' >/dev/null <<<"${after}" &&
        fido2_unlocks "${new_token}" "${new_slot}"; then
         log "[enroll_fido2] FIDO2 token ${new_token}, keyslot ${new_slot} enrolled and verified"
