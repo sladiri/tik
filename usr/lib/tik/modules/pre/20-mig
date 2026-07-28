@@ -7,6 +7,8 @@
 mig_dir="${TIK_MIG_MOUNT}"
 mig_container="${TIK_MIG_CONTAINER}"
 mig_partial="${TIK_MIG_CONTAINER}.partial"
+mig_key="${TIK_MIG_CONTAINER}.key"
+mig_key_partial="${TIK_MIG_CONTAINER}.key.partial"
 mig_retired=/var/lib/tik/mig.retired.luks
 snap_dir=homebk
 home_size=0
@@ -30,7 +32,16 @@ migration_secret_file() {
 migration_unlock_backup() {
     local passphrase
 
-    if tik_migration_backup_open; then
+    if [ -f "${mig_key}" ]; then
+        TIK_MIG_AUTH_FILE="${mig_key}"
+        tik_migration_backup_open "${TIK_MIG_AUTH_FILE}" ||
+            error "Disposable migration backup key could not unlock the backup"
+        TIK_MIG_ENCRYPTED=1
+        return 0
+    fi
+
+    if tik_migration_backup_uses_fido2; then
+        tik_migration_backup_open || error "FIDO2 token could not unlock the migration backup"
         TIK_MIG_ENCRYPTED=1
         return 0
     fi
@@ -50,60 +61,116 @@ migration_unlock_backup() {
     done
 }
 
+migration_random_key_file() {
+    local key_file="$1"
+
+    prun /usr/bin/install -m 0600 /dev/null "${key_file}"
+    prun /usr/bin/dd if=/dev/urandom of="${key_file}" bs=64 count=1 status=none
+}
+
+migration_passphrase_file() {
+    local passphrase passphrase_check
+
+    while true; do
+        logging=false
+        d --password --title="Set Migration Backup Passphrase"
+        passphrase="${result}"
+        d --password --title="Type Migration Backup Passphrase Again"
+        passphrase_check="${result}"
+        logging=true
+        if [ -n "${passphrase}" ] && [ "${passphrase}" = "${passphrase_check}" ]; then
+            migration_secret_file "${passphrase}"
+            unset passphrase passphrase_check
+            return
+        fi
+        unset passphrase passphrase_check
+        d --warning --no-wrap --title="Passphrase did not match" --text="Please try again"
+    done
+}
+
 migration_create_encrypted_backup() {
-    local recovery recovery_file custom custom_check custom_file=""
-    local fido2_device container_size
+    local protection="$1"
+    local auth_file bootstrap_slot container_size fido2_client_pin=no fido2_device="" metadata
     local fido2_devices=()
 
-    mapfile -t fido2_devices < <(tik_migration_fido2_devices)
-    [ "${#fido2_devices[@]}" -eq 1 ] ||
-        error "Encrypted migration backup requires exactly one connected FIDO2 token"
-    fido2_device="${fido2_devices[0]}"
-
-    recovery="$(tik_migration_generate_recovery_key)" || error "Failed to generate migration recovery passphrase"
-    recovery_file="$(migration_secret_file "${recovery}")"
-    TIK_MIG_AUTH_FILE="${recovery_file}"
-
-    logging=false
-    d --width=500 --height=500 --no-wrap --warning --icon=security-high-symbolic \
-        --title="Migration Backup Recovery Passphrase" \
-        --text="Save this recovery passphrase before continuing:\n\n<b><big>${recovery}</big></b>\n\n<span face='monospace'>$(qrencode "${recovery}" -t UTF8i)</span>"
-    logging=true
-    unset recovery
-
-    if d_opt --question --no-wrap --title="Add Migration Backup Passphrase?" \
-        --ok-label="Add Passphrase" --cancel-label="FIDO2 and Recovery Only" \
-        --text="Add a custom passphrase as another way to unlock the encrypted migration backup?"; then
-        while true; do
-            logging=false
-            d_opt --password --title="Set Migration Backup Passphrase"
-            custom="${result}"
-            d_opt --password --title="Type Migration Backup Passphrase Again"
-            custom_check="${result}"
-            logging=true
-            if [ -n "${custom}" ] && [ "${custom}" = "${custom_check}" ]; then
-                custom_file="$(migration_secret_file "${custom}")"
-                unset custom custom_check
-                break
+    case "${protection}" in
+        random)
+            migration_random_key_file "${mig_key_partial}"
+            auth_file="${mig_key_partial}"
+            ;;
+        fido2)
+            mapfile -t fido2_devices < <(tik_migration_fido2_devices)
+            [ "${#fido2_devices[@]}" -eq 1 ] ||
+                error "FIDO2 migration backup requires exactly one connected token"
+            fido2_device="${fido2_devices[0]}"
+            if d_opt --question --no-wrap --title="Require FIDO2 PIN?" \
+                --ok-label="PIN plus Touch" --cancel-label="Touch Only" \
+                --text="Require the FIDO2 token PIN plus touch to unlock the temporary migration backup?"; then
+                fido2_client_pin=yes
+                tik_fido2_pin_credentials_create TIK_MIG_FIDO2_CREDENTIALS "Enter Migration FIDO2 PIN"
             fi
-            unset custom custom_check
-            d --warning --no-wrap --title="Passphrase did not match" --text="Please try again"
-        done
-    fi
+            auth_file="$(prun /usr/bin/mktemp /run/tik-migration-bootstrap.XXXXXXXXXX)"
+            migration_random_key_file "${auth_file}"
+            ;;
+        passphrase)
+            auth_file="$(migration_passphrase_file)"
+            ;;
+        *) error "Unknown migration backup protection: ${protection}" ;;
+    esac
 
     container_size=$((home_size + home_size / 10 + 536870912))
     [ "${container_size}" -le "$((tik_stick_size - 268435456))" ] ||
         error "Not enough space for an encrypted migration backup"
     TIK_MIG_CONTAINER="${mig_partial}"
     prun /usr/bin/rm -f "${TIK_MIG_CONTAINER}"
-    tik_migration_backup_create "${container_size}" "${recovery_file}" "${custom_file}" "${fido2_device}"
-    tik_migration_backup_test_key "${recovery_file}" || error "Migration recovery passphrase verification failed"
-    tik_migration_backup_test_fido2 || error "Migration FIDO2 verification failed"
-    if [ -n "${custom_file}" ]; then
-        tik_migration_backup_test_key "${custom_file}" || error "Migration custom passphrase verification failed"
-        /usr/bin/rm -f "${custom_file}"
+    tik_migration_backup_create "${container_size}" "${auth_file}" "${fido2_device}" "${fido2_client_pin}"
+    if [ "${protection}" = fido2 ]; then
+        tik_migration_backup_test_fido2 || error "Migration FIDO2 verification failed"
+        metadata="$(tik_migration_luks_metadata)" || error "Migration FIDO2 metadata could not be read"
+        bootstrap_slot="$(/usr/bin/jq -r '
+            (.keyslots // {} | keys) as $slots |
+            [(.tokens // {} | to_entries[]) | select(.value.type == "systemd-fido2") | .value.keyslots[]] as $fido |
+            ($slots - $fido) | if length == 1 then .[0] else empty end' <<<"${metadata}")"
+        [ -n "${bootstrap_slot}" ] || error "Migration FIDO2 bootstrap keyslot could not be identified"
+        prun /usr/bin/systemd-cryptenroll --unlock-key-file="${auth_file}" \
+            --wipe-slot="${bootstrap_slot}" "${TIK_MIG_CONTAINER}"
+        metadata="$(tik_migration_luks_metadata)" || error "Migration FIDO2 metadata could not be read"
+        /usr/bin/jq -e '
+            [(.tokens // {} | to_entries[]) | select(.value.type == "systemd-fido2")] as $fido |
+            ($fido | length) == 1 and
+            ((.keyslots // {} | keys | sort) == ($fido[0].value.keyslots | sort))' \
+            >/dev/null <<<"${metadata}" || error "Migration FIDO2 bootstrap key was not removed"
+        prun /usr/bin/rm -f "${auth_file}"
+        TIK_MIG_AUTH_FILE=""
+    else
+        tik_migration_backup_test_key "${auth_file}" || error "Migration backup credential verification failed"
+        TIK_MIG_AUTH_FILE="${auth_file}"
     fi
     TIK_MIG_ENCRYPTED=1
+}
+
+migration_choose_protection() {
+    local options=("No encryption" "Encrypt with disposable random passphrase")
+    local fido2_devices=()
+
+    mapfile -t fido2_devices < <(tik_migration_fido2_devices)
+    if [ "${#fido2_devices[@]}" -eq 1 ]; then
+        options+=("Encrypt with FIDO2")
+    else
+        log "[mig] exactly one FIDO2 token not found; omitting FIDO2 backup option"
+    fi
+    options+=("Encrypt with passphrase")
+
+    d --list --column="Protection" --width=550 --height=350 \
+        --title="Protect Migration Backup" \
+        --text="Choose how to protect the temporary migration backup." "${options[@]}"
+    case "${result}" in
+        "No encryption") printf '%s' plaintext ;;
+        "Encrypt with disposable random passphrase") printf '%s' random ;;
+        "Encrypt with FIDO2") printf '%s' fido2 ;;
+        "Encrypt with passphrase") printf '%s' passphrase ;;
+        *) error "Unknown migration backup selection: ${result}" ;;
+    esac
 }
 
 prun /usr/bin/mkdir -p "${mig_dir}"
@@ -111,9 +178,11 @@ prun /usr/bin/mkdir -p "${mig_dir}"
 if [ -f "${mig_partial}" ]; then
     TIK_MIG_CONTAINER="${mig_partial}"
     tik_migration_backup_close
-    prun /usr/bin/rm -f "${mig_partial}"
+    prun /usr/bin/rm -f "${mig_partial}" "${mig_key_partial}"
     TIK_MIG_CONTAINER="${mig_container}"
 fi
+[ -f "${mig_container}" ] || prun /usr/bin/rm -f "${mig_key}"
+prun /usr/bin/rm -f "${mig_key_partial}"
 
 # A retired container has no usable credential and can be reclaimed on the next install.
 prun /usr/bin/rm -f "${mig_retired}"
@@ -144,6 +213,7 @@ if [ -n "$(/usr/bin/ls -A "${mig_dir}")" ]; then
             prun /usr/sbin/btrfs subvolume delete ${subsubvol}
         done
         prun-opt /usr/sbin/btrfs subvolume delete ${mig_dir}/${snap_dir}
+        prun-opt /usr/bin/rm "${mig_dir}/.tik-complete"
         prun-opt /usr/bin/rm ${mig_dir}/*.out
         prun-opt /usr/bin/rm ${mig_dir}/system-connections/*
         prun-opt /usr/bin/rmdir ${mig_dir}/system-connections
@@ -161,18 +231,15 @@ if [ -n "$(/usr/bin/ls -A "${mig_dir}")" ]; then
         prun-opt /usr/bin/rm -R ${mig_dir}/fprint/*
         prun-opt /usr/bin/rmdir ${mig_dir}/fprint
         prun-opt /usr/bin/rmdir ${mig_dir}/mnt
-        prun-opt /usr/bin/rm "${mig_dir}/.tik-complete"
     fi
 fi
 
-if [ "${TIK_MIG_ENCRYPTED}" -eq 1 ]; then
-    tik_migration_backup_close
-    if [ -z "${skipbackup:-}" ]; then
+if [ "${TIK_MIG_ENCRYPTED}" -eq 1 ] && [ -z "${skipbackup:-}" ]; then
+        tik_migration_backup_close
         prun /usr/bin/rm -f "${mig_container}"
-        [ -z "${TIK_MIG_AUTH_FILE}" ] || /usr/bin/rm -f "${TIK_MIG_AUTH_FILE}"
+        [ -z "${TIK_MIG_AUTH_FILE}" ] || prun /usr/bin/rm -f "${TIK_MIG_AUTH_FILE}"
         TIK_MIG_ENCRYPTED=0
         TIK_MIG_AUTH_FILE=""
-    fi
 fi
 
 get_disk
@@ -243,11 +310,9 @@ if [ -z "${skipbackup}" ]; then
     fi
 
     if [ "${migrate}" == 1 ]; then
-        if d_opt --question --no-wrap --title="Encrypt Migration Backup?" \
-            --ok-label="Encrypt with FIDO2" --cancel-label="Use Plaintext Backup" \
-            --text="Protect the temporary migration backup with the connected FIDO2 token?"; then
-            migration_create_encrypted_backup
-        fi
+        migration_protection="$(migration_choose_protection)"
+        [ "${migration_protection}" = plaintext ] ||
+            migration_create_encrypted_backup "${migration_protection}"
 
         # We're migrating, lets go!
         # Check for existing snapshot from interrupted backup and delete if it exists boo#1224824
@@ -300,10 +365,24 @@ if [ -z "${skipbackup}" ]; then
         prun /usr/bin/sync
         if [ "${TIK_MIG_ENCRYPTED}" -eq 1 ]; then
             tik_migration_backup_close
-            tik_migration_backup_test_key "${TIK_MIG_AUTH_FILE}" || error "Migration recovery passphrase could not reopen the backup"
-            tik_migration_backup_test_fido2 || error "FIDO2 token could not reopen the migration backup"
-            prun /usr/bin/mv "${mig_partial}" "${mig_container}"
-            TIK_MIG_CONTAINER="${mig_container}"
+            if [ -n "${TIK_MIG_AUTH_FILE}" ]; then
+                tik_migration_backup_test_key "${TIK_MIG_AUTH_FILE}" ||
+                    error "Migration backup credential could not reopen the backup"
+                if [ "${TIK_MIG_AUTH_FILE}" = "${mig_key_partial}" ]; then
+                    prun /usr/bin/mv "${mig_key_partial}" "${mig_key}"
+                    TIK_MIG_AUTH_FILE="${mig_key}"
+                    prun /usr/bin/sync
+                fi
+                prun /usr/bin/mv "${mig_partial}" "${mig_container}"
+                TIK_MIG_CONTAINER="${mig_container}"
+                prun /usr/bin/sync
+            else
+                # Promote the complete backup before authentication so a missed touch remains retryable.
+                prun /usr/bin/mv "${mig_partial}" "${mig_container}"
+                TIK_MIG_CONTAINER="${mig_container}"
+                prun /usr/bin/sync
+                tik_migration_backup_open || error "FIDO2 authentication could not reopen the completed migration backup"
+            fi
         fi
 
         tik_progress_step "Migration backup prepared" 100

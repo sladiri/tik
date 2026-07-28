@@ -4,6 +4,7 @@
 TIK_MIG_CONTAINER="${TIK_MIG_CONTAINER:-/var/lib/tik/mig.luks}"
 TIK_MIG_MAPPER="${TIK_MIG_MAPPER:-tik-migration}"
 TIK_MIG_MOUNT="${TIK_MIG_MOUNT:-/var/lib/tik/mig}"
+TIK_MIG_FIDO2_CREDENTIALS="${TIK_MIG_FIDO2_CREDENTIALS:-}"
 
 tik_migration_copy_if_present() {
     local source=$1
@@ -55,19 +56,33 @@ tik_migration_fido2_devices() {
         /usr/bin/awk '$1 ~ "^/dev/" { print $1 }'
 }
 
-tik_migration_generate_recovery_key() {
-    local byte i key=""
-    local modhex=(c b d e f g h i j k l n r t u v)
-    local bytes=()
+tik_migration_fido2_progress() {
+    d_opt --progress --pulsate --auto-close --no-cancel --width=500 \
+        --title="Touch FIDO2 Token" \
+        --text="Touch the FIDO2 token to confirm access to the temporary migration backup."
+}
 
-    mapfile -t bytes < <(/usr/bin/hexdump -v --format '1/1 "%u\n"' -n 32 /dev/urandom)
-    [ "${#bytes[@]}" -eq 32 ] || return 1
-    for ((i = 0; i < ${#bytes[@]}; i++)); do
-        [ "${i}" -gt 0 ] && [ "$((i % 4))" -eq 0 ] && key="${key}-"
-        byte="${bytes[i]}"
-        key="${key}${modhex[$((byte >> 4))]}${modhex[$((byte & 15))]}"
-    done
-    printf '%s' "${key}"
+tik_migration_fido2_ready() {
+    local action="$1"
+    local instruction="After pressing Continue, touch the FIDO2 token."
+
+    [ -z "${TIK_MIG_FIDO2_CREDENTIALS}" ] ||
+        instruction="PIN entered. After pressing Continue, touch the FIDO2 token."
+
+    d --info --no-wrap --width=500 --ok-label="Continue" \
+        --title="FIDO2 Token Required" \
+        --text="${action}\n\n${instruction}"
+}
+
+tik_migration_fido2_pin_prepare() {
+    local metadata
+
+    [ -z "${TIK_MIG_FIDO2_CREDENTIALS}" ] || return 0
+    metadata="$(tik_migration_luks_metadata)" || return 1
+    /usr/bin/jq -e 'any((.tokens // {} | to_entries[]);
+        .value.type == "systemd-fido2" and .value["fido2-clientPin-required"] == true)' \
+        >/dev/null <<<"${metadata}" || return 0
+    tik_fido2_pin_credentials_create TIK_MIG_FIDO2_CREDENTIALS "Enter Migration FIDO2 PIN"
 }
 
 tik_migration_backup_test_key() {
@@ -80,14 +95,33 @@ tik_migration_backup_test_key() {
 }
 
 tik_migration_backup_test_fido2() {
+    local credential_env=()
+    local pin_file=/dev/null
+
+    tik_migration_fido2_pin_prepare || return 1
+    if [ -n "${TIK_MIG_FIDO2_CREDENTIALS}" ]; then
+        credential_env=(/usr/bin/env "CREDENTIALS_DIRECTORY=${TIK_MIG_FIDO2_CREDENTIALS}")
+        pin_file="${TIK_MIG_FIDO2_CREDENTIALS}/cryptsetup.fido2-pin"
+    fi
+    tik_migration_fido2_ready "The installer will verify the FIDO2 migration backup credential."
     retval=0
-    prun-opt /usr/sbin/cryptsetup open --type luks2 --test-passphrase --token-only \
-        --token-type=systemd-fido2 "${TIK_MIG_CONTAINER}"
+    prun-opt "${credential_env[@]}" /usr/sbin/cryptsetup open --type luks2 --test-passphrase --token-only \
+        --token-type=systemd-fido2 "${TIK_MIG_CONTAINER}" <"${pin_file}" > >(tik_migration_fido2_progress)
     [ "${retval}" -eq 0 ]
+}
+
+tik_migration_backup_uses_fido2() {
+    local metadata
+
+    metadata="$(tik_migration_luks_metadata)" || return 1
+    /usr/bin/jq -e '[(.tokens // {} | to_entries[]) | select(.value.type == "systemd-fido2")] | length == 1' \
+        >/dev/null <<<"${metadata}"
 }
 
 tik_migration_backup_open() {
     local key_file="${1:-}"
+    local credential_env=()
+    local pin_file=/dev/null
 
     if [ -e "/dev/mapper/${TIK_MIG_MAPPER}" ]; then
         tik_migration_mapper_matches_container || {
@@ -100,8 +134,15 @@ tik_migration_backup_open() {
             prun-opt /usr/sbin/cryptsetup open --type luks2 --key-file="${key_file}" \
                 "${TIK_MIG_CONTAINER}" "${TIK_MIG_MAPPER}"
         else
-            prun-opt /usr/sbin/cryptsetup open --type luks2 --token-only \
-                --token-type=systemd-fido2 "${TIK_MIG_CONTAINER}" "${TIK_MIG_MAPPER}"
+            tik_migration_fido2_pin_prepare || return 1
+            if [ -n "${TIK_MIG_FIDO2_CREDENTIALS}" ]; then
+                credential_env=(/usr/bin/env "CREDENTIALS_DIRECTORY=${TIK_MIG_FIDO2_CREDENTIALS}")
+                pin_file="${TIK_MIG_FIDO2_CREDENTIALS}/cryptsetup.fido2-pin"
+            fi
+            tik_migration_fido2_ready "The installer will unlock the temporary migration backup."
+            prun-opt "${credential_env[@]}" /usr/sbin/cryptsetup open --type luks2 --token-only \
+                --token-type=systemd-fido2 "${TIK_MIG_CONTAINER}" "${TIK_MIG_MAPPER}" \
+                <"${pin_file}" > >(tik_migration_fido2_progress)
         fi
         [ "${retval}" -eq 0 ] || return "${retval}"
     fi
@@ -137,38 +178,38 @@ tik_migration_backup_close() {
 
 tik_migration_backup_create() {
     local size="$1"
-    local recovery_file="$2"
-    local custom_file="${3:-}"
-    local fido2_device="${4:-}"
+    local key_file="$2"
+    local fido2_device="${3:-}"
+    local fido2_client_pin="${4:-no}"
+    local credential_env=()
 
     [ ! -e "${TIK_MIG_CONTAINER}" ] || error "Migration backup already exists"
     prun /usr/bin/fallocate -l "${size}" "${TIK_MIG_CONTAINER}"
     prun /usr/bin/chmod 0600 "${TIK_MIG_CONTAINER}"
     prun /usr/sbin/cryptsetup luksFormat --batch-mode --type luks2 \
-        --key-file="${recovery_file}" "${TIK_MIG_CONTAINER}"
-
-    if [ -n "${custom_file}" ]; then
-        prun /usr/sbin/cryptsetup luksAddKey --batch-mode \
-            --key-file="${recovery_file}" --new-keyfile="${custom_file}" \
-            "${TIK_MIG_CONTAINER}"
-    fi
+        --key-file="${key_file}" "${TIK_MIG_CONTAINER}"
 
     if [ -n "${fido2_device}" ]; then
-        prun /usr/bin/systemd-cryptenroll --unlock-key-file="${recovery_file}" \
-            --fido2-device="${fido2_device}" --fido2-with-client-pin=no \
+        [ -z "${TIK_MIG_FIDO2_CREDENTIALS}" ] ||
+            credential_env=(/usr/bin/env "CREDENTIALS_DIRECTORY=${TIK_MIG_FIDO2_CREDENTIALS}")
+        tik_migration_fido2_ready "The installer will enroll the FIDO2 token for the temporary migration backup."
+        prun "${credential_env[@]}" /usr/bin/systemd-cryptenroll --unlock-key-file="${key_file}" \
+            --fido2-device="${fido2_device}" --fido2-with-client-pin="${fido2_client_pin}" \
             --fido2-with-user-presence=yes --fido2-with-user-verification=no \
-            "${TIK_MIG_CONTAINER}"
+            "${TIK_MIG_CONTAINER}" > >(tik_migration_fido2_progress)
     fi
 
-    prun /usr/sbin/cryptsetup open --type luks2 --key-file="${recovery_file}" \
+    prun /usr/sbin/cryptsetup open --type luks2 --key-file="${key_file}" \
         "${TIK_MIG_CONTAINER}" "${TIK_MIG_MAPPER}"
     prun /usr/sbin/mkfs.btrfs -f "/dev/mapper/${TIK_MIG_MAPPER}"
-    tik_migration_backup_open "${recovery_file}"
+    tik_migration_backup_open "${key_file}"
 }
 
 tik_migration_backup_retire() {
     local authorization_file="${1:-}"
     local before after items throwaway_file new_slot
+    local credential_env=()
+    local pin_file=/dev/null
     local old_slots=()
     local old_tokens=()
 
@@ -195,9 +236,15 @@ tik_migration_backup_retire() {
             --key-file="${authorization_file}" --new-keyfile="${throwaway_file}" \
             "${TIK_MIG_CONTAINER}"
     else
-        prun /usr/sbin/cryptsetup luksAddKey --batch-mode --token-only \
+        tik_migration_fido2_pin_prepare
+        if [ -n "${TIK_MIG_FIDO2_CREDENTIALS}" ]; then
+            credential_env=(/usr/bin/env "CREDENTIALS_DIRECTORY=${TIK_MIG_FIDO2_CREDENTIALS}")
+            pin_file="${TIK_MIG_FIDO2_CREDENTIALS}/cryptsetup.fido2-pin"
+        fi
+        tik_migration_fido2_ready "The installer will retire the temporary migration backup credential."
+        prun "${credential_env[@]}" /usr/sbin/cryptsetup luksAddKey --batch-mode --token-only \
             --token-type=systemd-fido2 --new-keyfile="${throwaway_file}" \
-            "${TIK_MIG_CONTAINER}"
+            "${TIK_MIG_CONTAINER}" <"${pin_file}" > >(tik_migration_fido2_progress)
     fi
 
     after="$(tik_migration_luks_metadata)" || error "Migration backup metadata could not be read after retirement"
@@ -224,5 +271,7 @@ tik_migration_backup_retire() {
         error "Migration backup credentials were not retired"
 
     prun /usr/bin/rm -f "${throwaway_file}"
+    tik_fido2_pin_credentials_remove "${TIK_MIG_FIDO2_CREDENTIALS}"
+    TIK_MIG_FIDO2_CREDENTIALS=""
     log "[tik_migration_backup_retire] migration backup credentials retired"
 }

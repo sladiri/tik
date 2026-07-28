@@ -63,6 +63,36 @@ d_opt() {
     return $retval
 }
 
+tik_fido2_pin_credentials_create() {
+    local -n output_dir=$1
+    local title=$2
+    local credentials_dir pin
+
+    logging=false
+    d --password --title="${title}"
+    pin="${result}"
+    logging=true
+    [ -n "${pin}" ] || error "FIDO2 PIN cannot be empty"
+
+    credentials_dir="$(/usr/bin/mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/tik-fido2-credentials.XXXXXXXXXX")"
+    /usr/bin/chmod 0700 "${credentials_dir}"
+    printf '%s' "${pin}" >"${credentials_dir}/cryptenroll.fido2-pin"
+    printf '%s' "${pin}" >"${credentials_dir}/cryptsetup.fido2-pin"
+    /usr/bin/chmod 0600 "${credentials_dir}"/*
+    unset pin result
+    output_dir="${credentials_dir}"
+}
+
+tik_fido2_pin_credentials_remove() {
+    local credentials_dir=${1:-}
+
+    case "${credentials_dir}" in
+        /run/user/*/tik-fido2-credentials.*|/tmp/tik-fido2-credentials.*)
+            /usr/bin/rm -rf -- "${credentials_dir}"
+            ;;
+    esac
+}
+
 # variant of privileged run (prun) function that doesn't require the pkexec call to return 0
 prun-opt() {
     if [ "${debug}" == "1" ]; then
