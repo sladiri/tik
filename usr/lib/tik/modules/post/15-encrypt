@@ -38,11 +38,7 @@ generate_recoveryKey() {
 }
 
 display_recoveryKey() {
-    local defaultmsg="This ${TIK_OS_NAME} system is encrypted and checks its own integrity on every boot\nIn the event of these integrity checks failing, you will need to use the Recovery Key provided below to enter this system\n\nLikely reasons for integrity checks failing include:\n\n• Secure Boot changed from enabled or disabled\n• Boot drive was moved to a different computer\n• Disk partitions were changed\n• Boot loader or initrd were altered unexpectedly\n\nIf you are unaware as to why the system is requesting the recovery key, this systems security may have been compromised\nThe best course of action may be to not unlock the disk until you can determine what changed to require the Recovery Key\n\nThis systems Recovery Key is:\n\n        <b><big>${key}</big></b>\n\nPlease save this secret Recovery Key in a secure location\n\n"
-    local fallbackmsg="In addition to your Passphrase a Recovery Key has been generated:\n\n        <b><big>${key}</big></b>\n\nPlease save this secret Recovery Key in a secure location\nIt may be used to regain access to this system if the other Passphrase becomes lost or forgotten\n\n"
-    local message
-    [ "${tik_encrypt_mode}" == 0 ] && message=${defaultmsg}
-    [ "${tik_encrypt_mode}" == 1 ] && message=${fallbackmsg}
+    local message="This ${TIK_OS_NAME} installation is encrypted. Its Recovery Key can unlock the new installation disk if another unlock method is unavailable:\n\n        <b><big>${key}</big></b>\n\nPlease save this secret Recovery Key in a secure location\n\n"
     log "[display_recoveryKey] displaying recovery key"
     logging=false
     d --width=500 --height=500 --no-wrap --warning --icon=security-high-symbolic --title="Encryption Recovery Key" --text="${message}You may optionally scan the recovery key off screen:\n<span face='monospace'>$(qrencode ${key} -t UTF8i)</span>\nFor more information please visit <tt>https://aeondesktop.org/encrypt</tt>"
@@ -54,23 +50,60 @@ fido2_devices() {
     LC_ALL=C SYSTEMD_COLORS=0 SYSTEMD_EMOJI=0 /usr/bin/systemd-cryptenroll --fido2-device=list 2>/dev/null | /usr/bin/awk '$1 ~ "^/dev/" { print $1 }'
 }
 
+fido2_progress() {
+    d_opt --progress --pulsate --auto-close --no-cancel --width=500 \
+        --title="Touch FIDO2 Token" \
+        --text="Touch the FIDO2 token to confirm disk unlock for the new ${TIK_OS_NAME} installation."
+}
+
+fido2_ready() {
+    local action="$1"
+    local instruction="After pressing Continue, touch the FIDO2 token."
+
+    [ -z "${TIK_TARGET_FIDO2_CREDENTIALS:-}" ] ||
+        instruction="PIN entered. After pressing Continue, touch the FIDO2 token."
+
+    d --info --no-wrap --width=500 --ok-label="Continue" \
+        --title="FIDO2 Token Required" \
+        --text="${action}\n\n${instruction}"
+}
+
 luks_metadata() {
     retval=0
     prun-opt /usr/sbin/cryptsetup luksDump --type luks2 --dump-json-metadata "${TIK_CRYPT_PART}"
     [ "${retval}" == 0 ]
 }
 
+fido2_pin_prepare() {
+    local metadata
+
+    [ -z "${TIK_TARGET_FIDO2_CREDENTIALS:-}" ] || return 0
+    metadata="$(luks_metadata)" || return 1
+    /usr/bin/jq -e 'any((.tokens // {} | to_entries[]);
+        .value.type == "systemd-fido2" and .value["fido2-clientPin-required"] == true)' \
+        >/dev/null <<<"${metadata}" || return 0
+    tik_fido2_pin_credentials_create TIK_TARGET_FIDO2_CREDENTIALS "Enter FIDO2 PIN"
+}
+
 fido2_unlocks() {
     local token_id="${1:-}"
     local keyslot="${2:-}"
     local options=()
+    local credential_env=()
+    local pin_file=/dev/null
 
     if [ -n "${token_id}" ]; then
         options+=(--token-id="${token_id}" --key-slot="${keyslot}")
     fi
+    fido2_pin_prepare || return 1
+    if [ -n "${TIK_TARGET_FIDO2_CREDENTIALS:-}" ]; then
+        credential_env=(/usr/bin/env "CREDENTIALS_DIRECTORY=${TIK_TARGET_FIDO2_CREDENTIALS}")
+        pin_file="${TIK_TARGET_FIDO2_CREDENTIALS}/cryptsetup.fido2-pin"
+    fi
 
     retval=0
-    prun-opt /usr/sbin/cryptsetup open --type luks2 --test-passphrase --token-only --token-type=systemd-fido2 "${options[@]}" "${TIK_CRYPT_PART}"
+    prun-opt "${credential_env[@]}" /usr/sbin/cryptsetup open --type luks2 --test-passphrase --token-only --token-type=systemd-fido2 "${options[@]}" "${TIK_CRYPT_PART}" \
+        <"${pin_file}" > >(fido2_progress)
     [ "${retval}" == 0 ]
 }
 
@@ -89,6 +122,7 @@ enroll_fido2() {
     local fido2_device
     local fido2_devices=()
     local fido2_options=(--fido2-with-user-presence=yes --fido2-with-user-verification=no)
+    local credential_env=()
     local new_slots=()
     local new_tokens=()
 
@@ -121,24 +155,31 @@ enroll_fido2() {
     if [ "${existing_count}" -gt 0 ] && d_opt --question --no-wrap --title="Existing FIDO2 Disk Key" --ok-label="Test Existing Key" --cancel-label="Enroll Another Key" --text="This disk already has a FIDO2 enrollment. Test whether the connected token can unlock it?"; then
         if fido2_unlocks; then
             log "[enroll_fido2] existing FIDO2 enrollment verified"
+            tik_fido2_pin_credentials_remove "${TIK_TARGET_FIDO2_CREDENTIALS:-}"
+            TIK_TARGET_FIDO2_CREDENTIALS=""
             return 0
         fi
+        tik_fido2_pin_credentials_remove "${TIK_TARGET_FIDO2_CREDENTIALS:-}"
+        TIK_TARGET_FIDO2_CREDENTIALS=""
         d --warning --no-wrap --title="Existing FIDO2 Key Unavailable" --text="The connected token could not use any existing FIDO2 enrollment. You may enroll it as an additional key."
     fi
 
-    if ! d_opt --question --no-wrap --title="Enroll FIDO2 Token?" --ok-label="Enroll FIDO2 Token" --cancel-label="Skip" --text="Use the detected FIDO2 token as an additional disk unlock fallback?"; then
+    if ! d_opt --question --no-wrap --title="Add FIDO2 Unlock to New Installation?" --ok-label="Add FIDO2" --cancel-label="Skip" --text="Use the detected FIDO2 token as an additional way to unlock the new ${TIK_OS_NAME} installation disk?"; then
         log "[enroll_fido2] FIDO2 enrollment declined"
         return 1
     fi
 
     if d_opt --question --no-wrap --title="Require FIDO2 PIN?" --ok-label="PIN plus Touch" --cancel-label="Touch Only" --text="Require the FIDO2 token PIN plus touch to unlock the disk?"; then
         fido2_options+=(--fido2-with-client-pin=yes)
+        tik_fido2_pin_credentials_create TIK_TARGET_FIDO2_CREDENTIALS "Enter FIDO2 PIN"
+        credential_env=(/usr/bin/env "CREDENTIALS_DIRECTORY=${TIK_TARGET_FIDO2_CREDENTIALS}")
     else
         fido2_options+=(--fido2-with-client-pin=no)
     fi
 
     retval=0
-    prun-opt /usr/bin/systemd-cryptenroll --unlock-key-file="${tik_keyfile}" --fido2-device="${fido2_device}" "${fido2_options[@]}" "${TIK_CRYPT_PART}"
+    prun-opt "${credential_env[@]}" /usr/bin/systemd-cryptenroll --unlock-key-file="${tik_keyfile}" --fido2-device="${fido2_device}" "${fido2_options[@]}" "${TIK_CRYPT_PART}" \
+        > >(fido2_progress)
     enroll_status="${retval}"
 
     if ! after="$(luks_metadata)" || ! /usr/bin/jq -e . >/dev/null <<<"${after}"; then
@@ -168,8 +209,11 @@ enroll_fido2() {
            .tokens[$token].type == "systemd-fido2" and
            .tokens[$token].keyslots == [$slot] and
            .keyslots[$slot] != null' >/dev/null <<<"${after}" &&
+       fido2_ready "The installer will verify FIDO2 unlock for the new ${TIK_OS_NAME} installation." &&
        fido2_unlocks "${new_token}" "${new_slot}"; then
         log "[enroll_fido2] FIDO2 token ${new_token}, keyslot ${new_slot} enrolled and verified"
+        tik_fido2_pin_credentials_remove "${TIK_TARGET_FIDO2_CREDENTIALS:-}"
+        TIK_TARGET_FIDO2_CREDENTIALS=""
         return 0
     fi
 
@@ -190,11 +234,13 @@ enroll_fido2() {
         error "Unverified FIDO2 enrollment could not be rolled back safely"
     fi
 
+    tik_fido2_pin_credentials_remove "${TIK_TARGET_FIDO2_CREDENTIALS:-}"
+    TIK_TARGET_FIDO2_CREDENTIALS=""
     fido2_failure "The FIDO2 token could not be enrolled and verified."
 }
 
 configure_encryption() {
-    local fido2_crypttab=""
+    local fido2_crypttab="" pw pw_check
 
     tik_target_mount "" "required"
     enroll_fido2 && fido2_crypttab=",fido2-device=auto"
@@ -244,25 +290,22 @@ configure_encryption() {
         # - 2 - Includes option ROMs on pluggable hardware, such as external GPUs. Attaching a GPU to your laptop shouldn't hinder booting.
         # - 3 - Firmware from pluggable hardware. Attaching hardware to your laptop shouldn't hinder booting
         prun /usr/bin/chroot "${TIK_ROOT_MNT}" sdbootutil -vv --esp-path /boot/efi --method=tpm2 enroll 1>&2
-    else
-        tik_progress_step "Setting encryption passphrase" 60
-        d --width=500 --height=300 --no-wrap --warning --icon=security-high-symbolic --title="Set Encryption Passphrase" --text="This ${TIK_OS_NAME} system is encrypted and will require a Passphrase on every boot\n\nYou will be prompted to set the Passphrase on the next screen\n\nFor more information please visit <tt>https://aeondesktop.org/encrypt</tt>"
-        log "[configure_encryption] Fallback Mode - Prompting user for passphrase for ${TIK_CRYPT_PART}"
+    fi
 
+    if d_opt --question --no-wrap --title="Add Passphrase to New Installation?" \
+        --ok-label="Add Passphrase" --cancel-label="Skip" \
+        --text="Add a passphrase as another way to unlock the new ${TIK_OS_NAME} installation disk?\n\nThis is separate from any migration backup passphrase."; then
+        tik_progress_step "Setting optional encryption passphrase" 70
+        log "[configure_encryption] adding optional passphrase for ${TIK_CRYPT_PART}"
         while true; do
             logging=false
-            d_opt --password --title="Set Encryption Passphrase"
+            d --password --title="Set New Installation Passphrase"
             pw="${result}"
-            d_opt --password --title="Type Passphrase Again"
+            d --password --title="Type New Installation Passphrase Again"
             pw_check="${result}"
             logging=true
 
-            # User cancelled both dialogs -> no passphrase set, just exit loop
-            if [ -z "${pw}" ] && [ -z "${pw_check}" ]; then
-                break
-            fi
-
-            if [ "${pw}" != "${pw_check}" ]; then
+            if [ -z "${pw}" ] || [ "${pw}" != "${pw_check}" ]; then
                 d --warning --no-wrap --title="Passphrase did not match" --text="Please try again"
                 pw=""
                 pw_check=""
@@ -270,10 +313,14 @@ configure_encryption() {
             fi
 
             prun /usr/sbin/cryptsetup luksAddKey --key-file="${tik_keyfile}" --batch-mode --force-password "${TIK_CRYPT_PART}" <<<"${pw}"
-            # Initrd wasn't generated by install or enroll as no TPM interaction, so do it now.
-            prun /usr/bin/chroot "${TIK_ROOT_MNT}" sdbootutil -vv --esp-path /boot/efi mkinitrd 1>&2
+            unset pw pw_check result
             break
         done
+    fi
+
+    # Fallback mode has no TPM enrollment to generate the initrd.
+    if [ "${tik_encrypt_mode}" == 1 ]; then
+        prun /usr/bin/chroot "${TIK_ROOT_MNT}" sdbootutil -vv --esp-path /boot/efi mkinitrd 1>&2
     fi
 
     # FIXME: Dracut gets confused by previous installations on occasion with the default config, remove override now initrd done

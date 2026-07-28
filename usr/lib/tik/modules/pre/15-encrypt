@@ -9,7 +9,7 @@
 # check_secureboot checks if secureboot is disabled for Fallback mode. Does not do anything if Default Mode.
 # encrypt_notification does nothing if Default Mode. For Fallback mode it provides a single notification containing the following information
 # - That Fallback Mode is enabled because [TPM 2.0 is missing | lacking features]
-# - That they will be prompted to enter a passphrase to encrypt their system later
+# - That they may add a FIDO2 token or passphrase as another unlock method later
 # - If Secureboot is disabled they will be encouraged to exit and enable it
 # - For more information go to rewrite https://aeondesktop.org/encrypt
 
@@ -51,7 +51,7 @@ check_secureboot() {
 
 encrypt_notification() {
     local preamble="This system does not meet the Recommended Hardware requirements for ${TIK_OS_NAME}"
-    local postamble="Disk Encryption will use <b>Fallback Mode</b>\nYou will be prompted to create a Passphrase later in the installation\nThis Passphrase will be required to unlock ${TIK_OS_NAME} on every boot\n\nFor more information please visit <tt>https://aeondesktop.org/encrypt</tt>"
+    local postamble="Disk Encryption will use <b>Fallback Mode</b>\nA Recovery Key will always be created\nYou may optionally add a FIDO2 token or passphrase later in the installation\nWithout another unlock method, the Recovery Key will be required on every boot\n\nFor more information please visit <tt>https://aeondesktop.org/encrypt</tt>"
     local secureboot_warning="It is <b>Strongly Recommended</b> to enable SecureBoot\n\nWithout SecureBoot this system will be at increased risk of attacks which could compromise the security of your data\nPlease <b>Cancel Installation</b> and enable SecureBoot\n\nFor more information please visit <tt>https://aeondesktop.org/encrypt</tt>"
     local reason
     # We're only going to show a notification when using Fallback mode
